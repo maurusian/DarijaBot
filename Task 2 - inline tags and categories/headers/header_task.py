@@ -4,8 +4,7 @@ from   pywikibot            import textlib
 from   pywikibot.exceptions import NoPageError
 
 import re, sys, os, random, json, time
-from   copy                 import deepcopy
-from   datetime             import datetime, timezone
+from   datetime             import datetime, timedelta, timezone
 from   sys                  import argv
 
 print("local path:",os.getcwd())
@@ -18,9 +17,20 @@ MAIN_PARAM_PAGE = "ميدياويكي:عطاشة2.1.json"
 
 LAST_RUN_FILE = local_folder+"/last_run.txt"
 
-DATE_FORMAT = "%Y-%m-%d %H:%M"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+LEGACY_DATE_FORMAT = "%Y-%m-%d %H:%M"
+INITIAL_LOOKBACK_HOURS = 24
 
 RECENT_LOG_FILE = local_folder+"/recent_log.txt"
+RECENT_LOG_RESET_FILE = local_folder+"/recent_log_last_reset.txt"
+RECENT_LOG_RESET_DAYS = 7
+
+FAILED_SAVE_FILE = local_folder+"/failed_saves.txt"
+SAVE_FAILURE_ALERT_THRESHOLD = 3
+
+BOT_CREATED_CATEGORY = "تصنيف:مقالات زادهوم داريجابوت"
+BOT_ARTICLE_RECHECK_FILE = local_folder+"/bot_article_last_recheck.txt"
+BOT_ARTICLE_RECHECK_DAYS = 7
 
 JOB_ID_MSG_PART = "نمرة د دّوزة {}"
 
@@ -76,8 +86,6 @@ site.login()
 
 pjason = get_main_task_params()
 
-RECENT_LOG_RETENTION_DAYS = pjason["RECENT_LOG_RETENTION_DAYS"]
-
 ################ End get parameters ##################
 
 def print_to_console_and_log(MSG):
@@ -88,17 +96,60 @@ def print_to_console_and_log(MSG):
 
 def get_last_run_datetime():
     if not os.path.exists(LAST_RUN_FILE):
-        with open(LAST_RUN_FILE,'w') as f:
-            return None
+        return None
 
     with open(LAST_RUN_FILE,'r') as f:
         datetime_str = f.read().strip()
 
-    return datetime.strptime(datetime_str,DATE_FORMAT)
+    if not datetime_str:
+        return None
 
-def write_run_time():
-    with open(LAST_RUN_FILE,'w') as f:
-        f.write(pywikibot.Timestamp.now().strftime(DATE_FORMAT))
+    for date_format in (DATE_FORMAT, LEGACY_DATE_FORMAT):
+        try:
+            parsed = datetime.strptime(datetime_str, date_format).replace(
+                tzinfo=timezone.utc
+            )
+            return pywikibot.Timestamp.fromtimestamp(parsed.timestamp(), timezone.utc)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid timestamp in {LAST_RUN_FILE}: {datetime_str!r}")
+
+def write_run_time(run_time):
+    """Atomically advance the recent-changes checkpoint."""
+    temporary_file = LAST_RUN_FILE + ".tmp"
+    with open(temporary_file, 'w', encoding='utf-8') as f:
+        f.write(run_time.astimezone(timezone.utc).strftime(DATE_FORMAT))
+    os.replace(temporary_file, LAST_RUN_FILE)
+
+def load_failed_saves():
+    if not os.path.exists(FAILED_SAVE_FILE):
+        return set()
+    with open(FAILED_SAVE_FILE, 'r', encoding='utf-8') as f:
+        return {title.strip() for title in f if title.strip()}
+
+def write_failed_saves(titles):
+    """Atomically persist pages whose saves must be retried."""
+    temporary_file = FAILED_SAVE_FILE + ".tmp"
+    with open(temporary_file, 'w', encoding='utf-8') as f:
+        for title in sorted(titles):
+            f.write(title + '\n')
+    os.replace(temporary_file, FAILED_SAVE_FILE)
+
+def bot_article_recheck_is_due(now=None):
+    current_time = time.time() if now is None else now
+    try:
+        with open(BOT_ARTICLE_RECHECK_FILE, 'r', encoding='utf-8') as f:
+            last_recheck = float(f.read().strip())
+    except (OSError, ValueError):
+        return True
+    return current_time - last_recheck >= BOT_ARTICLE_RECHECK_DAYS * 24 * 3600
+
+def write_bot_article_recheck_time(recheck_time=None):
+    current_time = time.time() if recheck_time is None else recheck_time
+    temporary_file = BOT_ARTICLE_RECHECK_FILE + '.tmp'
+    with open(temporary_file, 'w', encoding='utf-8') as f:
+        f.write(str(current_time))
+    os.replace(temporary_file, BOT_ARTICLE_RECHECK_FILE)
 
 def get_time_string():
     raw_time = pywikibot.Timestamp.now(tz=timezone.utc)
@@ -130,23 +181,38 @@ def get_final_target(page):
     return temp
 
 
-def delete_recent_log_if_old():
-    # Get the current time
-    current_time = time.time()
+def reset_recent_log_if_due(now=None):
+    """Empty the full-run page log once per reset interval.
 
-    if os.path.exists(RECENT_LOG_FILE):
-        # Get the file's last modification time
-        file_mod_time = os.path.getmtime(RECENT_LOG_FILE)
-        
-        # Calculate the file age in days
-        file_age_days = (current_time - file_mod_time) / (24 * 3600)
-        
-        # Check if the file is older than the given number of days
-        if file_age_days > RECENT_LOG_RETENTION_DAYS:
-            os.remove(RECENT_LOG_FILE)
-            print(f"{RECENT_LOG_FILE} deleted.")
-        else:
-            print(f"{RECENT_LOG_FILE} is not old enough to delete.")
+    A separate timestamp is necessary because appending page titles continually
+    refreshes the log file's modification time.
+    """
+    current_time = time.time() if now is None else now
+    last_reset = None
+
+    if os.path.exists(RECENT_LOG_RESET_FILE):
+        try:
+            with open(RECENT_LOG_RESET_FILE, 'r', encoding='utf-8') as f:
+                last_reset = float(f.read().strip())
+        except (OSError, ValueError):
+            pass
+
+    reset_interval = RECENT_LOG_RESET_DAYS * 24 * 3600
+    reset_due = last_reset is None or current_time - last_reset >= reset_interval
+    if not reset_due:
+        return False
+
+    log_temporary_file = RECENT_LOG_FILE + '.tmp'
+    with open(log_temporary_file, 'w', encoding='utf-8'):
+        pass
+    os.replace(log_temporary_file, RECENT_LOG_FILE)
+
+    reset_temporary_file = RECENT_LOG_RESET_FILE + '.tmp'
+    with open(reset_temporary_file, 'w', encoding='utf-8') as f:
+        f.write(str(current_time))
+    os.replace(reset_temporary_file, RECENT_LOG_RESET_FILE)
+    print_to_console_and_log(f'{RECENT_LOG_FILE} reset after weekly interval.')
+    return True
 
 #List of subprograms
 ##Help functions
@@ -230,7 +296,11 @@ def get_final_redirect_target(page):
     Given a Pywikibot page object, returns the final target of the page's redirect chain,
     or the page itself if it is not a redirect page.
     """
+    seen = set()
     while page.isRedirectPage():
+        if page in seen:
+            raise pywikibot.exceptions.CircularRedirectError(page)
+        seen.add(page)
         page = page.getRedirectTarget()
     return page
 
@@ -238,7 +308,7 @@ def get_final_redirect_target(page):
 ##############################################No category tag treatment##############################################
 ###Tags
 NO_CATEGORY_TAG = pjason["JOBS"]["NoCategoryTag"]["TAGCODE"] #"{{مقالة ما مصنفاش}}"
-CATEGORY_ISSUE_RGX = "{{مقالة خاصها تقاد\|.+مامصنفاش.+}}"
+CATEGORY_ISSUE_RGX = r"{{مقالة خاصها تقاد\|.+مامصنفاش.+}}"
 
 ###Save messages
 ADD_NO_CAT_TAG_MESSAGE = pjason["JOBS"]["NoCategoryTag"]["ADD_SAVE_MESSAGE"] #'طاڭ ديال "مقالة مامصنفاش" تزاد.'
@@ -291,7 +361,7 @@ def setNoCategoryTag(page,text,MESSAGE):
 ##############################################No backlinks tag treatment##############################################
 ###Tags
 ORPHANED_PAGE_TAG = pjason["JOBS"]["NoBacklinkTag"]["TAGCODE"] #"{{مقالة مقطوعة من شجرة}}"
-ORPHANED_ISSUE_RGX = "{{مقالة خاصها تقاد\|.+مقطوعة.+}}"
+ORPHANED_ISSUE_RGX = r"{{مقالة خاصها تقاد\|.+مقطوعة.+}}"
 
 ###Save messages
 ADD_ORPHAN_TAG_MESSAGE = pjason["JOBS"]["NoBacklinkTag"]["ADD_SAVE_MESSAGE"] #'طاڭ ديال "مقطوعة من شجرة" تزاد.'
@@ -321,7 +391,7 @@ def setNoBacklinkTag(page,text,MESSAGE):
 ###Tags
 CUL_DE_SAC_TAG = pjason["JOBS"]["setNoOutLinkTag"]["TAGCODE"] #"{{مقالة زنقة ماكاتخرجش}}"
 OUTLINK_PATTERN = r'\[\[.+?\]\]'
-CUL_DE_SAC_ISSUE_RGX = "{{مقالة خاصها تقاد\|.+ماكاتخرجش.+}}"
+CUL_DE_SAC_ISSUE_RGX = r"{{مقالة خاصها تقاد\|.+ماكاتخرجش.+}}"
 
 ###Save messages
 ADD_DEADEND_TAG_MESSAGE = pjason["JOBS"]["setNoOutLinkTag"]["ADD_SAVE_MESSAGE"] #"طّاڭ ديال زنقة ماكاتخرجش تزاد"
@@ -330,24 +400,27 @@ REMOVE_DEADEND_TAG_MESSAGE = pjason["JOBS"]["setNoOutLinkTag"]["RMV_SAVE_MESSAGE
 ###Functions
 def setNoOutLinkTag(page,text,MESSAGE):
     print("setNoOutLinkTag")
-    has_deadend_tag = False
-    should_not_add_tag = False
+    has_deadend_tag = CUL_DE_SAC_TAG in text
+    has_outlink = False
     regexp = re.compile(CUL_DE_SAC_ISSUE_RGX,flags=re.DOTALL)
-    if CUL_DE_SAC_TAG in text:
-        has_deadend_tag = True
-    else:
-        links = re.findall(OUTLINK_PATTERN,text)
-        for link in links:
-            link_page = pywikibot.Page(site,link[2:-2].split('|')[0])
-            link_page = get_final_target(link_page) #make sure the linked page is not a redirect page, but its final target
-            if link_page.text != '' and validate_page(link_page):
-                should_not_add_tag = True
+    for link in re.findall(OUTLINK_PATTERN, remove_comments(text)):
+        title = link[2:-2].split('|')[0].split('#')[0].strip()
+        if not title:
+            continue
+        try:
+            target = get_final_redirect_target(pywikibot.Page(site, title))
+            if (target.site == site and target.namespace() == ARTICLE_NAMESPACE
+                    and target != page and validate_page(target)):
+                has_outlink = True
                 break
+        except (NoPageError, pywikibot.exceptions.InvalidTitleError,
+                pywikibot.exceptions.CircularRedirectError):
+            continue
 
-    if (has_deadend_tag or regexp.search(text)) and should_not_add_tag:
+    if has_deadend_tag and has_outlink:
         text = text.replace(CUL_DE_SAC_TAG,'').strip()
         MESSAGE += REMOVE_DEADEND_TAG_MESSAGE+SPACE
-    elif not has_deadend_tag and not regexp.search(text) and not should_not_add_tag:
+    elif not has_deadend_tag and not regexp.search(text) and not has_outlink:
         text = CUL_DE_SAC_TAG + "\n" + text
         MESSAGE += ADD_DEADEND_TAG_MESSAGE+SPACE
     return text,MESSAGE
@@ -380,9 +453,12 @@ def is_created_by_bot(page):
 # Helper function to calculate the sum of bytes added by human users (non-bot)
 def is_human_edits_sum_exceed_1000_bytes(page):
     total_bytes = 0
-    for revision in page.revisions():
+    revisions = list(page.revisions())
+    revision_sizes = {revision.revid: revision.size for revision in revisions}
+    for revision in revisions:
         if not is_bot(revision.user):
-            total_bytes += revision.size
+            parent_size = revision_sizes.get(revision.parentid, 0)
+            total_bytes += max(0, revision.size - parent_size)
         if total_bytes > 1000:
             return True  # Early exit if it exceeds 1000 bytes
     return False
@@ -396,7 +472,8 @@ def is_human_pure_text_sum_exceed_1000_bytes(page):
             curr_revision = page.getOldVersion(revision.revid)
             prev_text = pywikibot.textlib.removeDisabledParts(prev_revision)
             curr_text = pywikibot.textlib.removeDisabledParts(curr_revision)
-            diff_bytes = len(curr_text) - len(prev_text)
+            diff_bytes = (len(curr_text.encode('utf-8'))
+                          - len(prev_text.encode('utf-8')))
             total_text_bytes += max(0, diff_bytes)  # Only consider positive increases
         if total_text_bytes > 1000:
             return True  # Early exit if it exceeds 1000 bytes
@@ -445,7 +522,9 @@ REMOVE_NO_SOURCE_TAG_MESSAGE = pjason["JOBS"]["NoSourceTag"]["RMV_SAVE_MESSAGE"]
 ###Regex and regex-like
 #SOURCE_EXIST_PATTERN = r"ref.+?/ref" #probably not needed
 #REF_TAG = "<ref" #probably not needed
-NO_SOURCES_ISSUE_RGX = "{{"+pjason["JOBS"]["NoSourceTag"]["GENERIC_FIX_ART_TAG_NAME"]+"\|.+"+pjason["JOBS"]["NoSourceTag"]["RELATED_ARY_NAME_STR"]+".+}}"
+NO_SOURCES_ISSUE_RGX = (r"{{" + pjason["JOBS"]["NoSourceTag"]["GENERIC_FIX_ART_TAG_NAME"]
+                        + r"\|.+" + pjason["JOBS"]["NoSourceTag"]["RELATED_ARY_NAME_STR"]
+                        + r".+}}")
 SOURCE_PATTERN = r"<ref[^>]*>"
 SRC_SFN_PATTERN = r"\{\{[Ss]fn\|([^}|]+)(\|[^}|]+)*\}\}" #matches {{sfn}} tag with parameters
 
@@ -572,9 +651,14 @@ RMV_PICTURE_MISSING_TAG = pjason["JOBS"]["NoPicturetag"]["RMV_SAVE_MESSAGE"] #pi
 
 ###Functions
 
-def has_pictures_or_videos(page):
-    print(f"page.imagelinks(): {page.imagelinks()}")
-    return bool(page.imagelinks())
+def has_rendered_page_image(page):
+    """Return whether MediaWiki selected an image rendered on the page.
+
+    This includes images supplied to an infobox indirectly by Wikidata/Lua,
+    which cannot be detected reliably by inspecting the article wikitext or
+    searching the infobox template source for property IDs.
+    """
+    return page.page_image() is not None
 
 def remove_comments(text):
     """Remove commented-out sections from wiki text."""
@@ -645,7 +729,7 @@ def setNoPicturetag(page,text,MESSAGE):
     #regexp3 = re.compile(PIC_REGEX3,flags=re.DOTALL)
 
     
-    has_picture = has_pictures(text)
+    has_picture = has_pictures(text) or has_rendered_page_image(page)
 
     print(f"has_picture: {has_picture}")
     
@@ -825,34 +909,55 @@ if __name__=="__main__":
     }
 
     print_to_console_and_log('Number of passed arguments: '+str(len(argv)))
-    local_args = None
-    if len(argv)>2:
-        if len(argv) > 3:
-            local_args = argv[3:]
-
-
     JOB_ID = random_n_digit_integer(year_based_integer())
     print_to_console_and_log('Job ID '+str(JOB_ID))
 
-    if local_args is not None and local_args[0] == '-l':
+    last_edited_mode = '-l' in argv[1:]
+    run_started_at = pywikibot.Timestamp.now(tz=timezone.utc)
+    failed_saves = load_failed_saves()
+    bot_article_recheck_due = False
+
+    if last_edited_mode:
         last_run_time = get_last_run_datetime()
+        if last_run_time is None:
+            last_run_time = run_started_at - timedelta(
+                hours=INITIAL_LOOKBACK_HOURS
+            )
+            print_to_console_and_log(
+                f'No checkpoint found; looking back {INITIAL_LOOKBACK_HOURS} hours'
+            )
         print_to_console_and_log('Last run time '+str(last_run_time))
         print_to_console_and_log("running for last changed pages")
-        #load last changed
-        last_changes = site.recentchanges(reverse=True,bot=False,namespaces=[ARTICLE_NAMESPACE],top_only=True,start=last_run_time)
-        #create page pool
-        #NEXT: check other potential last_change tyfpes
-
-        pool = [pywikibot.Page(site, item['title']) for item in last_changes]
+        last_changes = site.recentchanges(
+            reverse=True,
+            bot=False,
+            namespaces=[ARTICLE_NAMESPACE],
+            top_only=True,
+            start=last_run_time,
+            end=run_started_at,
+        )
+        # A page may occur more than once in recent changes. Preserve API order
+        # while treating each page only once.
+        titles = dict.fromkeys(failed_saves)
+        titles.update(dict.fromkeys(item['title'] for item in last_changes))
+        bot_article_recheck_due = bot_article_recheck_is_due()
+        if bot_article_recheck_due:
+            print_to_console_and_log(
+                f'Adding weekly bot-article recheck from {BOT_CREATED_CATEGORY}'
+            )
+            bot_created_category = pywikibot.Category(site, BOT_CREATED_CATEGORY)
+            titles.update(
+                (page.title(), None)
+                for page in bot_created_category.articles(
+                    namespaces=[ARTICLE_NAMESPACE]
+                )
+            )
+        pool = [pywikibot.Page(site, title) for title in titles]
 
     else:
 
         print_to_console_and_log("Creating working pool")
-        #pool = site.allpages(namespace=ARTICLE_NAMESPACE, filterredir=False)
-        #testing with single page
-        title = "جايحة إنفلوانزا لحلوف ديال 2009-2010 في المغرب"
-        pool = [pywikibot.Page(site,title)]
-        #pool = [page for page in site.allpages() if validate_page(page)]
+        pool = list(site.allpages(namespace=ARTICLE_NAMESPACE, filterredir=False))
     #"""
 
     #pool = [pywikibot.Page(site, 'جن')]
@@ -862,11 +967,20 @@ if __name__=="__main__":
     #pool = list(pywikibot.Category(site,'تصنيف:مقالات زناقي ماكايخرّجوش').articles())
     #pool = list(pywikibot.Category(site,'تصنيف:مقالات مقطوعين من شجرة').articles())
 
-    pool_size = len(list(deepcopy(pool)))
+    pool_size = len(pool)
     print_to_console_and_log('Pool size: '+str(pool_size))
     i = 1
-    delete_recent_log_if_old()
-    pages_in_log = load_pages_in_log()
+    # The last-edited job must reconsider a page after every human edit. The
+    # recent log predates this mode and would suppress such pages for days.
+    if last_edited_mode:
+        pages_in_log = []
+    else:
+        reset_recent_log_if_due()
+        pages_in_log = load_pages_in_log()
+    consecutive_save_failures = 0
+    maximum_consecutive_save_failures = 0
+    save_attempts = 0
+    save_failures_this_run = 0
 
     with open(RECENT_LOG_FILE,'a',encoding='utf-8') as f:
         
@@ -877,7 +991,9 @@ if __name__=="__main__":
             
             
             if str(page.title()) not in pages_in_log:
-                    
+                page_title = page.title()
+                save_failed = False
+
                 MESSAGE = ""
                     
                 if validate_page(page):
@@ -896,15 +1012,25 @@ if __name__=="__main__":
                     if new_text != page.text:
                         #print("page text has been changed")
                         page.text = new_text
+                        if JOB_ID is not None:
+                            MESSAGE+=" - "+JOB_ID_MSG_PART.format(JOB_ID)
+                        save_attempts += 1
                         try:
-                            if JOB_ID is not None:
-                                MESSAGE+=" - "+JOB_ID_MSG_PART.format(JOB_ID)
                             page.save(MESSAGE)
-                        except:
-                            #LOG_PAGE_TITLE = 
-                            #log_error(LOG_PAGE_TITLE,log_message,save_log_message,site)
-                            print(sys.exc_info())
-                            continue
+                            consecutive_save_failures = 0
+                        except Exception as error:
+                            save_failed = True
+                            save_failures_this_run += 1
+                            consecutive_save_failures += 1
+                            maximum_consecutive_save_failures = max(
+                                maximum_consecutive_save_failures,
+                                consecutive_save_failures,
+                            )
+                            failed_saves.add(page_title)
+                            write_failed_saves(failed_saves)
+                            print_to_console_and_log(
+                                f'Failed to save {page_title!r}: {error!r}'
+                            )
                             
                         #cha = input("continue to next page?\n")
                 """
@@ -925,7 +1051,27 @@ if __name__=="__main__":
                             continue
                 """
 
-                f.write(page.title()+'\n')
+                if not save_failed and page_title in failed_saves:
+                    failed_saves.remove(page_title)
+                    write_failed_saves(failed_saves)
+
+                if not last_edited_mode:
+                    f.write(page.title()+'\n')
             i+=1
 
-    write_run_time()
+    if last_edited_mode:
+        # Use the time captured before querying. Edits made during this run are
+        # therefore included by the next run instead of falling into a gap.
+        write_run_time(run_started_at)
+        if bot_article_recheck_due:
+            write_bot_article_recheck_time()
+
+    print_to_console_and_log(
+        f'Save summary: {save_failures_this_run}/{save_attempts} failed; '
+        f'{len(failed_saves)} queued for retry'
+    )
+    if maximum_consecutive_save_failures >= SAVE_FAILURE_ALERT_THRESHOLD:
+        raise RuntimeError(
+            f'{maximum_consecutive_save_failures} consecutive save attempts '
+            f'failed (alert threshold: {SAVE_FAILURE_ALERT_THRESHOLD})'
+        )
