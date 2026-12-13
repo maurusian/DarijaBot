@@ -137,4 +137,5 @@ dmypy.json
 
 
 #tracking files
-save_users.txt
+/save_users.txt
+!/save_users_initial.txt

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from sys import argv
 import os, json
 import traceback
+from pathlib import Path
+from welcome_history import WelcomeHistory, checkpoint_start, runtime_dir, save_checkpoint
 #from arywikibotlib import getOnlyArticles
 
 global_param_file = "ميدياويكي:پاراميطرات عامة.json"
@@ -41,10 +43,6 @@ ACCT_SAVE_MESSAGE = "ترحيب ب خدايمي"
 IP_SAVE_MESSAGE = "ترحيب ب أيپي"
 
 ARTICLE_NAMESPACE = 0
-
-LAST_RUN_FILE = local_folder+"/last_run.txt"
-
-USERS_FILE = local_folder+"/save_users.txt"
 
 DATE_FORMAT = "%Y-%m-%d %H:%M"
 
@@ -84,21 +82,6 @@ NAMESPACES = {0:'Articles'
              ,829:'Module discussion'
              ,'any':'any'
              }
-
-def get_last_run_datetime():
-    if not os.path.exists(LAST_RUN_FILE):
-        with open(LAST_RUN_FILE,'w') as f:
-            return None
-
-    with open(LAST_RUN_FILE,'r') as f:
-        datetime_str = f.read().strip()
-
-    return datetime.strptime(datetime_str,DATE_FORMAT)
-
-def write_run_time():
-    with open(LAST_RUN_FILE,'w') as f:
-        f.write(pywikibot.Timestamp.now().strftime(DATE_FORMAT))
-    
 
 def get_random_admin():
     seed = int(datetime.now().strftime("%H%M%S%f"))
@@ -180,11 +163,9 @@ def get_users_oldest_registration_date(username,ary_reg_date):
 
 if __name__ == '__main__':
     print(len(argv))
-    if len(argv)>2:
-        if len(argv) > 3:
-            local_args = argv[3:]
-    else:
-        local_args = None
+    runtime = runtime_dir()
+    treated_users = WelcomeHistory(Path(local_folder), runtime)
+    local_args = argv[3:] or None
 
     #local_args = 0 
     if local_args is not None:
@@ -192,11 +173,14 @@ if __name__ == '__main__':
         namespaces = []
         pools = []
         if local_args[0] == '-l':
-            last_run_time = get_last_run_datetime()
+            run_start = pywikibot.Timestamp.now(tz=timezone.utc)
+            start = checkpoint_start(Path(local_folder), runtime, run_start)
+            last_run_time = pywikibot.Timestamp.fromtimestamp(start.timestamp(), timezone.utc)
             print(last_run_time)
             print("running for last changed pages")
             #load last changed
-            last_changes = site.recentchanges(reverse=True,bot=False,top_only=True,start=last_run_time)
+            last_changes = site.recentchanges(reverse=True, bot=False, top_only=True,
+                                              start=last_run_time, end=run_start)
             #create page pool
             #NEXT: check other potential last_change types
 
@@ -228,6 +212,8 @@ if __name__ == '__main__':
                     contributors = dict(page.contributors())
 
                     for contributor in contributors.keys():
+                        if contributor in treated_users:
+                            continue
                         try:
                             user = pywikibot.User(site,contributor)
                         except pywikibot.exceptions.InvalidTitleError:
@@ -247,6 +233,7 @@ if __name__ == '__main__':
                                     SAVE_MESSAGE = IP_SAVE_MESSAGE
                                 user_talk_page.text = WELCOME
                                 user_talk_page.save(SAVE_MESSAGE)
+                                treated_users.record(contributor)
                             else:
                                 talk_page_contributors = dict(user_talk_page.contributors())
                                 #print(page.title())
@@ -263,37 +250,24 @@ if __name__ == '__main__':
                                         SAVE_MESSAGE = IP_SAVE_MESSAGE
                                     user_talk_page.text = WELCOME
                                     user_talk_page.save(SAVE_MESSAGE)
+                                    treated_users.record(contributor)
                 except pywikibot.exceptions.NoPageError:
                     print("Skipped non existing page")
                 i+=1
-        write_run_time()
+        if local_args[0] == '-l':
+            save_checkpoint(runtime, run_start)
 
     
-    with open(USERS_FILE,"r",encoding="utf-8") as sv:
-        treated_users = sv.read().split()
-
     new_users = get_new_users(site, limit=NEWUSER_COUNT_LIMIT)
-    with open(USERS_FILE,"a",encoding="utf-8") as sv:
-        user_count = len(list(new_users))
-        print("User count: "+str(user_count))
-        i=1
-        for user in new_users:
-            print('*********'+str(i)+'/'+str(user_count))
-            username = user.username
-            #print(username)
-            #break
-            if username not in treated_users and 'bot' not in user.groups(): #validate_user(user) and ,, not needed anymore
-                time = get_time_string()
-                admin = get_random_admin()
-                WELCOME = ACCT_WELCOME_TAG.replace("{admin}",admin).replace("{time}",time)
-                SAVE_MESSAGE = ACCT_SAVE_MESSAGE
-                user_acct = pywikibot.User(site,username)
-                user_talk_page = user_acct.getUserTalkPage()
-                if user_talk_page.text == "":
-                    user_talk_page.text = WELCOME
-                    user_talk_page.save(SAVE_MESSAGE)
-                #break
-            i+=1
-            sv.write(username+"\n")
+    for user in new_users:
+        username = user.username
+        if username in treated_users or 'bot' in user.groups():
+            continue
+        user_talk_page = user.getUserTalkPage()
+        if user_talk_page.text == "":
+            user_talk_page.text = ACCT_WELCOME_TAG.replace(
+                "{admin}", get_random_admin()).replace("{time}", get_time_string())
+            user_talk_page.save(ACCT_SAVE_MESSAGE)
+            treated_users.record(username)
     
 #'''
