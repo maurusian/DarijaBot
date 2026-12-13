@@ -243,6 +243,24 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(self.h.setBotArticleTag(self.p, '{{مقال بوتي}}\nBody', ''),
                          ('Body', 'remove '))
 
+    def test_bot_tag_blocks_unreviewed(self):
+        for tag in ('{{مقال بوتي}}', '{{ مقال_بوتي }}'):
+            self.assertEqual(self.h.setUnreviewedTag(self.p, tag, 'prior'), (tag, 'prior'))
+        self.p.revisions.assert_not_called()
+
+    def test_bot_replaces_unreviewed(self):
+        self.history(self.p, [861, 1010, 988])
+        bot = '{{مقال بوتي}}\n'
+        body = 'Body\n<!-- {{مقال مامراجعش}} -->'
+        for header in ('{{مقال مامراجعش|date=غشت 2023}}\n',
+                       bot + '{{ مقال_مامراجعش }}\n', '{{مقال مامراجعش}}\n' + bot):
+            with self.subTest(header=header):
+                result, summary = self.h.setBotArticleTag(self.p, header + body, '')
+                self.assertEqual(result, bot + body)
+                self.assertIn('مامراجعش', summary)
+                self.assertEqual(self.h.setUnreviewedTag(self.p, result, summary), (result, summary))
+                self.assertEqual(self.h.setBotArticleTag(self.p, result, ''), (result, ''))
+
     def test_utf8_threshold(self):
         for count in (500, 501):
             self.history(self.p, [10, 10 + count * 2])

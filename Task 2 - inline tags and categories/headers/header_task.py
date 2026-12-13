@@ -530,6 +530,15 @@ MOROCCAN_MONTHS = (
     'يوليوز', 'غشت', 'شتنبر', 'أكتوبر', 'نونبر', 'دجنبر',
 )
 UNREVIEWED_PATTERN = re.compile(r'\{\{\s*مقال[ _]+مامراجعش\s*(?:\||\}\})')
+UNREVIEWED_TEMPLATE = re.compile(r'\{\{\s*مقال[ _]+مامراجعش\s*(?:\|[^{}]*)?\}\}(?:[ \t]*\n)?')
+BOT_TAG_PATTERN = re.compile(
+    r'\{\{\s*' + re.escape(BOT_ARTICLE_TAG[2:-2].strip()).replace(r'\ ', '[ _]+')
+    + r'\s*(?:\|[^{}]*)?\}\}'
+)
+
+
+def has_bot_tag(text):
+    return BOT_TAG_PATTERN.search(textlib.removeDisabledParts(text, tags=['comment', 'nowiki']))
 
 
 def is_experienced_editor(username):
@@ -537,7 +546,8 @@ def is_experienced_editor(username):
 
 
 def setUnreviewedTag(page, text, message):
-    if page.namespace() != ARTICLE_NAMESPACE or UNREVIEWED_PATTERN.search(remove_comments(text)):
+    if (page.namespace() != ARTICLE_NAMESPACE or has_bot_tag(text)
+            or UNREVIEWED_PATTERN.search(remove_comments(text))):
         return text, message
 
     # Read oldest first so creation never contributes and we can stop at 500.
@@ -564,12 +574,18 @@ def setUnreviewedTag(page, text, message):
 
 def setBotArticleTag(page,text,MESSAGE):
 
-    if BOT_ARTICLE_TAG in text and not isBotArticle(page):
-        text = text.replace(BOT_ARTICLE_TAG,"").strip()
+    tagged = has_bot_tag(text)
+    if isBotArticle(page):
+        cleaned = textlib.replaceExcept(text, UNREVIEWED_TEMPLATE, '', ['comment', 'nowiki'])
+        if cleaned != text:
+            MESSAGE += 'طّاڭ ديال مقال مامراجعش تحيّد '
+            text = cleaned
+        if not tagged:
+            text = BOT_ARTICLE_TAG+'\n'+text
+            MESSAGE += ADD_BOT_ARTICLE_TAG_MESSAGE+SPACE
+    elif tagged:
+        text = textlib.replaceExcept(text, BOT_TAG_PATTERN, '', ['comment', 'nowiki']).strip()
         MESSAGE += REMOVE_BOT_ARTICLE_TAG_MESSAGE+SPACE
-    elif not BOT_ARTICLE_TAG in text and isBotArticle(page):
-        text = BOT_ARTICLE_TAG+'\n'+text
-        MESSAGE += ADD_BOT_ARTICLE_TAG_MESSAGE+SPACE
     
     return text,MESSAGE
 
