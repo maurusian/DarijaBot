@@ -6,6 +6,7 @@ from   pywikibot.exceptions import NoPageError
 import re, sys, os, random, json, time
 from   datetime             import datetime, timedelta, timezone
 from   sys                  import argv
+from functools import lru_cache
 
 print("local path:",os.getcwd())
 print("script path:",os.path.dirname(__file__))
@@ -497,6 +498,46 @@ def isBotArticle(page):
         # If none of the above conditions disqualify it, it's a bot article
     return True
 
+MOROCCAN_MONTHS = (
+    'يناير', 'فبراير', 'مارس', 'أبريل', 'ماي', 'يونيو',
+    'يوليوز', 'غشت', 'شتنبر', 'أكتوبر', 'نونبر', 'دجنبر',
+)
+UNREVIEWED_PATTERN = re.compile(r'\{\{\s*مقال[ _]+مامراجعش\s*(?:\||\}\})')
+
+
+@lru_cache(maxsize=4096)
+def is_experienced_editor(username):
+    if not username:
+        return False
+    return bool({'sysop', 'patroller'}.intersection(pywikibot.User(site, username).groups()))
+
+
+def setUnreviewedTag(page, text, message):
+    if page.namespace() != ARTICLE_NAMESPACE or UNREVIEWED_PATTERN.search(remove_comments(text)):
+        return text, message
+
+    # Read oldest first so creation never contributes and we can stop at 500.
+    history = iter(page.revisions(reverse=True))
+    creation = next(history, None)
+    if creation is None or creation.parentid or is_experienced_editor(creation.user):
+        return text, message
+    previous = creation
+    reviewed_bytes = 0
+    for revision in history:
+        if revision.parentid != previous.revid:
+            return text, message  # Incomplete history cannot establish the delta.
+        delta = abs(revision.size - previous.size)
+        if delta and is_experienced_editor(revision.user):
+            reviewed_bytes += delta
+            if reviewed_bytes >= 500:
+                return text, message
+        previous = revision
+
+    created = creation.timestamp
+    date = f'{MOROCCAN_MONTHS[created.month - 1]} {created.year}'
+    return '{{مقال مامراجعش|date=' + date + '}}\n' + text, message + 'طّاڭ ديال مقال مامراجعش تزاد '
+
+
 def setBotArticleTag(page,text,MESSAGE):
 
     if BOT_ARTICLE_TAG in text and not isBotArticle(page):
@@ -906,6 +947,7 @@ if __name__=="__main__":
                    ,'setNoOutLinkTag': setNoOutLinkTag
                    ,'setNoPicturetag': setNoPicturetag
                    ,'setBotArticleTag': setBotArticleTag
+                   ,'setUnreviewedTag': setUnreviewedTag
     }
 
     print_to_console_and_log('Number of passed arguments: '+str(len(argv)))

@@ -66,7 +66,9 @@ class HeaderTests(unittest.TestCase):
             p.categories.return_value = []
             p.backlinks.return_value = []
             p.page_image.return_value = None
-            p.revisions.return_value = [SimpleNamespace(user='Editor')]
+            p.revisions.return_value = [SimpleNamespace(
+                user='Editor', revid=1, parentid=0, size=1200,
+                timestamp=pywikibot.Timestamp(2010, 8, 24))]
             self.pages[title] = p
         return self.pages[title]
 
@@ -189,6 +191,49 @@ class HeaderTests(unittest.TestCase):
                 self.assertEqual(self.h.is_human_pure_text_sum_exceed_1000_bytes(self.p), filtered)
                 self.assertEqual(self.h.isBotArticle(self.p), not filtered)
 
+    def test_unreviewed_creation_months(self):
+        months = 'يناير فبراير مارس أبريل ماي يونيو يوليوز غشت شتنبر أكتوبر نونبر دجنبر'
+        for month, name in enumerate(months.split(), 1):
+            with self.subTest(month=name):
+                self.p.revisions.return_value[0].timestamp = pywikibot.Timestamp(2003, month, 22)
+                result, summary = self.h.setUnreviewedTag(self.p, 'Body', 'prior ')
+                self.assertEqual(result, '{{مقال مامراجعش|date=' + name + ' 2003}}\nBody')
+                self.assertTrue(summary.startswith('prior '))
+                self.assertEqual(self.h.setUnreviewedTag(self.p, result, ''), (result, ''))
+        self.p.revisions.assert_called_with(reverse=True)
+
+    def test_unreviewed_scope(self):
+        for body in ('{{مقال مامراجعش}}', '{{ مقال_مامراجعش |date=ماي 2020}}'):
+            self.assertEqual(self.h.setUnreviewedTag(self.p, body, ''), (body, ''))
+        self.p.namespace.return_value = 1
+        self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
+        self.p.revisions.assert_not_called()
+
+    def test_unreviewed_creator_exemption(self):
+        pywikibot.User.side_effect = lambda site, name: Mock(groups=lambda: [name])
+        for group in ('sysop', 'patroller', 'autopatrolled'):
+            with self.subTest(group=group):
+                self.p.revisions.return_value[0].user = group
+                result = self.h.setUnreviewedTag(self.p, 'Body', 'prior ')
+                if group == 'autopatrolled':
+                    self.assertIn('{{مقال مامراجعش|', result[0])
+                else:
+                    self.assertEqual(result, ('Body', 'prior '))
+
+    def test_unreviewed_absolute_deltas(self):
+        groups = {'Editor': ['sysop'], 'Patrol': ['patroller'], 'Auto': ['autopatrolled']}
+        pywikibot.User.side_effect = lambda site, name: Mock(groups=lambda: groups.get(name, []))
+        history = self.p.revisions.return_value
+        history[0].user = 'Newcomer'
+        # Creation and the autopatrolled user's 900 bytes don't count.
+        for user, size in [('Auto', 2100), ('Editor', 2400), ('Patrol', 2201)]:
+            history.append(SimpleNamespace(user=user, size=size, parentid=len(history),
+                                           revid=len(history) + 1))
+        self.assertIn('{{مقال مامراجعش|', self.h.setUnreviewedTag(self.p, 'Body', '')[0])
+        for size in (2200, 1800):
+            history[-1].size = size
+            self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
+
     def test_1960_retag(self):
         page = self.page('عوام 1960')
         self.history(page, [861, 1010, 988])
@@ -218,6 +263,7 @@ class HeaderTests(unittest.TestCase):
         Path(self.h.RECENT_LOG_FILE).write_text('Article\n')
         self.category.articles.return_value = [self.page('Old')]
         self.job('Article', 'Article')
+        self.assertIn('{{مقال مامراجعش|date=غشت 2010}}', self.p.text)
         self.p.save.assert_called_once()
         self.page('Old').save.assert_called_once()
         query = self.site.recentchanges.call_args.kwargs
