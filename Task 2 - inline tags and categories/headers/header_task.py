@@ -7,6 +7,8 @@ import re, sys, os, random, json, time
 from   datetime             import datetime, timedelta, timezone
 from   sys                  import argv
 from functools import lru_cache
+import sqlite3
+from contextlib import closing
 
 print("local path:",os.getcwd())
 print("script path:",os.path.dirname(__file__))
@@ -441,62 +443,87 @@ BOT_LIST = ['AmgharBot', 'DarijaBot', 'InternetArchiveBot','MediaWiki default'
 ###Functions    
 
 # Helper function to check if a user is a bot based on the "bot" flag or the bot_list
+USER_LOG = os.path.join(local_folder, 'user_groups.sqlite3')
+user_db = None
+
+
+def prepare_user_log(db, now):
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, groups_json TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS reset_time (stamp REAL)')
+        row = db.execute('SELECT stamp FROM reset_time').fetchone()
+        if not row or now - row[0] >= 7 * 86400:
+            db.execute('DELETE FROM users')
+            db.execute('DELETE FROM reset_time')
+            db.execute('INSERT INTO reset_time VALUES (?)', (now,))
+    user_groups.cache_clear()
+
+
+@lru_cache(maxsize=4096)
+def user_groups(username):
+    if not username:
+        return frozenset()
+    if user_db is not None:
+        row = user_db.execute('SELECT groups_json FROM users WHERE name=?', (username,)).fetchone()
+        if row:
+            return frozenset(json.loads(row[0]))
+    groups = frozenset(pywikibot.User(site, username).groups())
+    if user_db is not None:
+        with user_db:
+            user_db.execute('INSERT OR REPLACE INTO users VALUES (?, ?)',
+                            (username, json.dumps(sorted(groups))))
+    return groups
+
+
 def is_bot(user):
-    user_obj = pywikibot.User(site, user)
-    #print(user)
-    return 'bot' in user_obj.groups() or user in BOT_LIST
+    return user in BOT_LIST or 'bot' in user_groups(user)
 
-# Helper function to check if an article was created by a bot
+
 def is_created_by_bot(page):
-    first_revision = list(page.revisions())[-1]
-    return is_bot(first_revision.user)
+    first = next(iter(page.revisions(reverse=True, total=1)), None)
+    return bool(first and is_bot(first.user))
 
-# Helper function to calculate the sum of bytes added by human users (non-bot)
+
 def is_human_edits_sum_exceed_1000_bytes(page):
     total_bytes = 0
-    revisions = list(page.revisions())
-    revision_sizes = {revision.revid: revision.size for revision in revisions}
-    for revision in revisions:
-        if not is_bot(revision.user):
-            parent_size = revision_sizes.get(revision.parentid, 0)
-            total_bytes += max(0, revision.size - parent_size)
-        if total_bytes > 1000:
-            return True  # Early exit if it exceeds 1000 bytes
+    previous_size = 0
+    for revision in page.revisions(reverse=True):
+        if revision.size > previous_size and not is_bot(revision.user):
+            total_bytes += revision.size - previous_size
+            if total_bytes > 1000:
+                return True
+        previous_size = revision.size
     return False
 
-# Helper function to calculate the sum of pure text added by human users
+
+def filtered_revision_size(page, revid):
+    # getOldVersion caches full text on its Page. Discard that page after use.
+    snapshot = pywikibot.Page(page.site, page.title())
+    content = textlib.removeDisabledParts(snapshot.getOldVersion(revid))
+    return len(content.encode('utf-8'))
+
+
 def is_human_pure_text_sum_exceed_1000_bytes(page):
-    total_text_bytes = 0
-    for revision in page.revisions():
-        if not is_bot(revision.user):
-            prev_revision = page.getOldVersion(revision.parentid) if revision.parentid else ''
-            curr_revision = page.getOldVersion(revision.revid)
-            prev_text = pywikibot.textlib.removeDisabledParts(prev_revision)
-            curr_text = pywikibot.textlib.removeDisabledParts(curr_revision)
-            diff_bytes = (len(curr_text.encode('utf-8'))
-                          - len(prev_text.encode('utf-8')))
-            total_text_bytes += max(0, diff_bytes)  # Only consider positive increases
-        if total_text_bytes > 1000:
-            return True  # Early exit if it exceeds 1000 bytes
+    total = 0
+    last_id, last_size = 0, 0
+    for revision in page.revisions(reverse=True):
+        if is_bot(revision.user):
+            continue
+        if revision.parentid != last_id:
+            last_size = filtered_revision_size(page, revision.parentid) if revision.parentid else 0
+        size = filtered_revision_size(page, revision.revid)
+        total += max(0, size - last_size)
+        if total > 1000:
+            return True
+        last_id, last_size = revision.revid, size
     return False
 
-# Main function to check if an article is a bot article
+
 def isBotArticle(page):
-    # Step 1: Check if the article was created by a bot
-    if not is_created_by_bot(page):
-        return False
-
-    # Step 2: Check if no human has edited the article
-    human_edits_count = sum(1 for rev in page.revisions() if not is_bot(rev.user))
-    if human_edits_count > 0:
-        # Step 3: Check if the sum of human edits (in bytes) exceeds 1000 bytes
-        if is_human_edits_sum_exceed_1000_bytes(page):
-            # Step 4: Check if the sum of pure text added by humans exceeds 1000 bytes
-            if is_human_pure_text_sum_exceed_1000_bytes(page):
-                return False
-
-        # If none of the above conditions disqualify it, it's a bot article
-    return True
+    return is_created_by_bot(page) and not (
+        is_human_edits_sum_exceed_1000_bytes(page)
+        and is_human_pure_text_sum_exceed_1000_bytes(page)
+    )
 
 MOROCCAN_MONTHS = (
     'يناير', 'فبراير', 'مارس', 'أبريل', 'ماي', 'يونيو',
@@ -505,11 +532,8 @@ MOROCCAN_MONTHS = (
 UNREVIEWED_PATTERN = re.compile(r'\{\{\s*مقال[ _]+مامراجعش\s*(?:\||\}\})')
 
 
-@lru_cache(maxsize=4096)
 def is_experienced_editor(username):
-    if not username:
-        return False
-    return bool({'sysop', 'patroller'}.intersection(pywikibot.User(site, username).groups()))
+    return bool({'sysop', 'patroller'}.intersection(user_groups(username)))
 
 
 def setUnreviewedTag(page, text, message):
@@ -938,8 +962,75 @@ def add_smth_not_right_tag(page,text,MESSAGE):
 
 #site = pywikibot.Site()
 
-if __name__=="__main__":
+RECHECK_CURSOR = os.path.join(local_folder, 'bot_article_cursor.json')
+RECHECK_BATCH_SIZE = 100
+RECHECK_BUDGET_MINUTES = int(os.environ.get('RECHECK_BUDGET_MINUTES', '45'))
 
+
+def scheduled_pages(failed_saves, end):
+    deadline = time.monotonic() + RECHECK_BUDGET_MINUTES * 60
+    start = get_last_run_datetime()
+    if start is None:
+        start = end - timedelta(hours=INITIAL_LOOKBACK_HOURS)
+    print_to_console_and_log(f'Recent changes from {start} to {end}')
+    seen = set(failed_saves)
+    for title in sorted(seen):
+        yield pywikibot.Page(site, title)
+
+    changes = site.recentchanges(
+        reverse=True, bot=False, namespaces=[ARTICLE_NAMESPACE],
+        top_only=True, start=start, end=end,
+    )
+    for change in changes:
+        title = change['title']
+        if title not in seen:
+            seen.add(title)
+            yield pywikibot.Page(site, title)
+
+    # The foreground work is complete, including durable retries for failed saves.
+    write_run_time(end)
+    if not bot_article_recheck_is_due():
+        return
+
+    try:
+        with open(RECHECK_CURSOR, encoding='utf-8') as f:
+            cursor = json.load(f)
+    except FileNotFoundError:
+        cursor = {}
+
+    # Finish each batch before checking the budget so a slow batch still advances.
+    while time.monotonic() < deadline:
+        result = site.simple_request(
+            action='query', list='categorymembers', cmtitle=BOT_CREATED_CATEGORY,
+            cmnamespace=ARTICLE_NAMESPACE, cmlimit=RECHECK_BATCH_SIZE, **cursor,
+        ).submit()
+        members = result['query']['categorymembers']
+        print_to_console_and_log(f'Bot article recheck batch: {len(members)}')
+        for member in members:
+            if member['title'] not in seen:
+                yield pywikibot.Page(site, member['title'])
+
+        next_cursor = result.get('continue', {})
+        if next_cursor and next_cursor == cursor:
+            raise RuntimeError('Category continuation did not advance')
+        cursor = next_cursor
+        with open(RECHECK_CURSOR + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(cursor, f)
+        os.replace(RECHECK_CURSOR + '.tmp', RECHECK_CURSOR)
+        if not cursor:
+            write_bot_article_recheck_time()
+            return
+    print_to_console_and_log('Recheck time budget reached; resuming next run.')
+
+
+def log_peak_memory():
+    if sys.platform.startswith('linux'):
+        import resource
+        peak_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print_to_console_and_log(f'Peak process memory: {peak_kib / 1024:.1f} MiB')
+
+
+def main():
     function_map = {
                     'setNoSourceTag': setNoSourceTag
                    ,'setNoCategoryTag': setNoCategoryTag
@@ -957,100 +1048,38 @@ if __name__=="__main__":
     last_edited_mode = '-l' in argv[1:]
     run_started_at = pywikibot.Timestamp.now(tz=timezone.utc)
     failed_saves = load_failed_saves()
-    bot_article_recheck_due = False
-
     if last_edited_mode:
-        last_run_time = get_last_run_datetime()
-        if last_run_time is None:
-            last_run_time = run_started_at - timedelta(
-                hours=INITIAL_LOOKBACK_HOURS
-            )
-            print_to_console_and_log(
-                f'No checkpoint found; looking back {INITIAL_LOOKBACK_HOURS} hours'
-            )
-        print_to_console_and_log('Last run time '+str(last_run_time))
-        print_to_console_and_log("running for last changed pages")
-        last_changes = site.recentchanges(
-            reverse=True,
-            bot=False,
-            namespaces=[ARTICLE_NAMESPACE],
-            top_only=True,
-            start=last_run_time,
-            end=run_started_at,
-        )
-        # A page may occur more than once in recent changes. Preserve API order
-        # while treating each page only once.
-        titles = dict.fromkeys(failed_saves)
-        titles.update(dict.fromkeys(item['title'] for item in last_changes))
-        bot_article_recheck_due = bot_article_recheck_is_due()
-        if bot_article_recheck_due:
-            print_to_console_and_log(
-                f'Adding weekly bot-article recheck from {BOT_CREATED_CATEGORY}'
-            )
-            bot_created_category = pywikibot.Category(site, BOT_CREATED_CATEGORY)
-            titles.update(
-                (page.title(), None)
-                for page in bot_created_category.articles(
-                    namespaces=[ARTICLE_NAMESPACE]
-                )
-            )
-        pool = [pywikibot.Page(site, title) for title in titles]
-
-    else:
-
-        print_to_console_and_log("Creating working pool")
-        pool = list(site.allpages(namespace=ARTICLE_NAMESPACE, filterredir=False))
-    #"""
-
-    #pool = [pywikibot.Page(site, 'جن')]
-    #pool = list(pywikibot.Category(site,'تصنيف:مقالات ناقصينهوم تصاور').articles())
-    #pool = list(pywikibot.Category(site,'تصنيف:مقالات بلا مصادر').articles())
-    #pool = list(pywikibot.Category(site,'تصنيف:أرتيكلات مامربوطينش معا ويكيداطا').articles())
-    #pool = list(pywikibot.Category(site,'تصنيف:مقالات زناقي ماكايخرّجوش').articles())
-    #pool = list(pywikibot.Category(site,'تصنيف:مقالات مقطوعين من شجرة').articles())
-
-    pool_size = len(pool)
-    print_to_console_and_log('Pool size: '+str(pool_size))
-    i = 1
-    # The last-edited job must reconsider a page after every human edit. The
-    # recent log predates this mode and would suppress such pages for days.
-    if last_edited_mode:
-        pages_in_log = []
+        pool = scheduled_pages(failed_saves, run_started_at)
+        pages_in_log = set()
     else:
         reset_recent_log_if_due()
-        pages_in_log = load_pages_in_log()
+        pages_in_log = set(load_pages_in_log())
+        pool = site.allpages(namespace=ARTICLE_NAMESPACE, filterredir=False)
+
     consecutive_save_failures = 0
     maximum_consecutive_save_failures = 0
     save_attempts = 0
     save_failures_this_run = 0
 
     with open(RECENT_LOG_FILE,'a',encoding='utf-8') as f:
-        
-        for page in pool:
-            print_to_console_and_log('*********'+str(i)+'/'+str(pool_size))
-            
-            #print(pages_in_log[:20])
-            
-            
+        for i, page in enumerate(pool, 1):
+            if i % 25 == 0:
+                log_peak_memory()
+            print_to_console_and_log(f'Processing page {i}: {page.title()}')
             if str(page.title()) not in pages_in_log:
                 page_title = page.title()
                 save_failed = False
 
                 MESSAGE = ""
-                    
+
                 if validate_page(page):
                     #print("checking page "+str(i))
-                        
+
                     new_text = page.text
 
                     for func in function_map.keys():
-
-                       
                         new_text,MESSAGE = function_map[func](page,new_text,MESSAGE)
-                        
-                            
 
-                        
                     if new_text != page.text:
                         #print("page text has been changed")
                         page.text = new_text
@@ -1073,25 +1102,6 @@ if __name__=="__main__":
                             print_to_console_and_log(
                                 f'Failed to save {page_title!r}: {error!r}'
                             )
-                            
-                        #cha = input("continue to next page?\n")
-                """
-                elif page.isRedirectPage():
-                    #handling transfer category for redirect pages
-                    new_text = page.text
-                    new_text,MESSAGE = add_redirect_cat(page,new_text,MESSAGE)
-
-                    if new_text != page.text:
-                            
-                        page.text = new_text
-                        try:
-                            if JOB_ID is not None:
-                                MESSAGE+=" - "+JOB_ID_MSG_PART.format(JOB_ID)
-                            page.save(MESSAGE)
-                        except:
-                            #log_error(LOG_PAGE_TITLE,log_message,save_log_message,site)
-                            continue
-                """
 
                 if not save_failed and page_title in failed_saves:
                     failed_saves.remove(page_title)
@@ -1099,15 +1109,8 @@ if __name__=="__main__":
 
                 if not last_edited_mode:
                     f.write(page.title()+'\n')
-            i+=1
 
-    if last_edited_mode:
-        # Use the time captured before querying. Edits made during this run are
-        # therefore included by the next run instead of falling into a gap.
-        write_run_time(run_started_at)
-        if bot_article_recheck_due:
-            write_bot_article_recheck_time()
-
+    log_peak_memory()
     print_to_console_and_log(
         f'Save summary: {save_failures_this_run}/{save_attempts} failed; '
         f'{len(failed_saves)} queued for retry'
@@ -1117,3 +1120,18 @@ if __name__=="__main__":
             f'{maximum_consecutive_save_failures} consecutive save attempts '
             f'failed (alert threshold: {SAVE_FAILURE_ALERT_THRESHOLD})'
         )
+
+
+if __name__ == '__main__':
+    # Toolforge runs Linux. Closing the descriptor releases the lock even on OOM.
+    with open(os.path.join(local_folder, 'header_task.lock'), 'a') as lock:
+        if os.name == 'posix':
+            import fcntl
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('Header maintenance already running; skipping this invocation.')
+                sys.exit(0)
+        with closing(sqlite3.connect(USER_LOG)) as user_db:
+            prepare_user_log(user_db, time.time())
+            main()

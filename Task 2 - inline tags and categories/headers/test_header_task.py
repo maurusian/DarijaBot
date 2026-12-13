@@ -27,8 +27,8 @@ class HeaderTests(unittest.TestCase):
         self.site = Mock()
         self.site.recentchanges.return_value = []
         self.pages = {}
-        self.category = Mock()
-        self.category.articles.return_value = []
+        self.submit = self.site.simple_request.return_value.submit
+        self.submit.return_value = {'query': {'categorymembers': []}}
         self.item = Mock()
         self.item.get.return_value = {'claims': {}}
         self.item.sitelinks = {}
@@ -41,7 +41,7 @@ class HeaderTests(unittest.TestCase):
         jobs['BotArticleTag']['TAGCODE'] = '{{مقال بوتي}}'
         self.page('ميدياويكي:عطاشة2.1.json').text = json.dumps({'JOBS': jobs})
         for target, value in [
-            ('pywikibot.Site', self.site), ('pywikibot.Category', self.category),
+            ('pywikibot.Site', self.site), ('pywikibot.Category', Mock()),
             ('pywikibot.ItemPage.fromPage', self.item),
             ('pywikibot.User', Mock(groups=lambda: [])),
             ('pywikibot.textlib.extract_templates_and_params', []),
@@ -165,7 +165,7 @@ class HeaderTests(unittest.TestCase):
         page.revisions.return_value = [
             SimpleNamespace(revid=i+1, parentid=i, size=size,
                             user='Editor' if i else 'DarijaBot')
-            for i, size in reversed(list(enumerate(sizes)))]
+            for i, size in enumerate(sizes)]
 
     def test_is_bot(self):
         self.assertTrue(self.h.is_bot('AmgharBot'))
@@ -261,7 +261,7 @@ class HeaderTests(unittest.TestCase):
 
     def test_hourly(self):
         Path(self.h.RECENT_LOG_FILE).write_text('Article\n')
-        self.category.articles.return_value = [self.page('Old')]
+        self.submit.return_value = {'query': {'categorymembers': [{'title': 'Old'}]}}
         self.job('Article', 'Article')
         self.assertIn('{{مقال مامراجعش|date=غشت 2010}}', self.p.text)
         self.p.save.assert_called_once()
@@ -272,9 +272,66 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(checkpoint, query['end'].replace(microsecond=0))
         self.job()
         self.assertEqual(self.site.recentchanges.call_args.kwargs['start'], checkpoint)
-        self.category.articles.assert_called_once()
+        self.submit.assert_called_once()
         self.h.write_bot_article_recheck_time(100)
         self.assertTrue(self.h.bot_article_recheck_is_due(100 + 7 * 86400))
+
+    def test_weekly_user_log(self):
+        pywikibot.User.return_value.groups = Mock(return_value=[])
+        with patch('time.time', return_value=1000) as clock:
+            self.job('First')
+            clock.return_value += 7 * 86400 - 1
+            self.job('Next')
+            pywikibot.User.return_value.groups.assert_called_once()
+            clock.return_value += 1
+            pywikibot.User.return_value.groups.return_value = ['patroller']
+            self.job('Third')
+            self.assertEqual(pywikibot.User.return_value.groups.call_count, 2)
+            self.assertNotIn('{{مقال مامراجعش', self.page('Third').text)
+            self.job('Fourth')
+            self.assertEqual(pywikibot.User.return_value.groups.call_count, 2)
+            self.assertNotIn('{{مقال مامراجعش', self.page('Fourth').text)
+
+    def test_multiple_batches(self):
+        self.submit.side_effect = [
+            {'query': {'categorymembers': [{'title': 'First'}]},
+             'continue': {'continue': '-||', 'cmcontinue': 'page2'}},
+            {'query': {'categorymembers': [{'title': 'Second'}]}},
+        ]
+        self.job()
+        self.page('First').save.assert_called_once()
+        self.page('Second').save.assert_called_once()
+        self.assertFalse(self.h.bot_article_recheck_is_due())
+
+    def test_resume_category_after_interruption(self):
+        cursor = {'continue': '-||', 'cmcontinue': 'page2'}
+        self.submit.return_value = {'query': {'categorymembers': [{'title': 'First'}]},
+                                    'continue': cursor}
+        with patch('time.monotonic', return_value=0) as clock:
+            self.page('First').save.side_effect = lambda summary: setattr(clock, 'return_value', 99999)
+            self.job()
+        self.assertEqual(self.site.simple_request.call_args.kwargs['cmlimit'], 100)
+        self.assertTrue(self.h.bot_article_recheck_is_due())
+        self.submit.return_value = {'query': {'categorymembers': [{'title': 'Second'}]}}
+        second = self.page('Second')
+        second.revisions.side_effect = RuntimeError('interrupted')
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            self.job()
+        self.assertIsNotNone(self.h.get_last_run_datetime())
+        second.revisions.side_effect = None
+        self.job()
+        self.assertEqual(self.site.simple_request.call_args.kwargs['cmcontinue'], 'page2')
+        self.assertFalse(self.h.bot_article_recheck_is_due())
+        second.save.assert_called_once()
+
+    def test_stream_recent_changes(self):
+        def changes(**kwargs):
+            yield {'title': 'Article'}
+            self.p.save.assert_called_once()
+            yield {'title': 'Next'}
+        self.site.recentchanges.side_effect = changes
+        self.job()
+        self.page('Next').save.assert_called_once()
 
     def test_checkpoint_formats(self):
         path = Path(self.h.LAST_RUN_FILE)
