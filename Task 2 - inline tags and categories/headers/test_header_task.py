@@ -27,8 +27,8 @@ class HeaderTests(unittest.TestCase):
         self.site = Mock()
         self.site.recentchanges.return_value = []
         self.pages = {}
-        self.submit = self.site.simple_request.return_value.submit
-        self.submit.return_value = {'query': {'categorymembers': []}}
+        self.site.allpages.return_value = []
+        self.site.simple_request.side_effect = self.request
         self.item = Mock()
         self.item.get.return_value = {'claims': {}}
         self.item.sitelinks = {}
@@ -57,11 +57,21 @@ class HeaderTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
+    def request(self, **params):
+        if params.get('prop') != 'revisions':
+            raise AssertionError(params)
+        rows = [dict(vars(r), timestamp=str(getattr(r, 'timestamp', pywikibot.Timestamp(2010, 8, 24))))
+                for r in self.page(params['titles']).revisions(reverse=True)]
+        request = Mock()
+        request.submit.return_value = {'query': {'pages': [{'revisions': rows}]}}
+        return request
+
     def page(self, title):
         if title not in self.pages:
             p = Mock(site=self.site, text='Body')
             p.title.return_value = title
             p.namespace.return_value = 0
+            p.protection.return_value = {}
             p.isRedirectPage.return_value = False
             p.categories.return_value = []
             p.backlinks.return_value = []
@@ -74,7 +84,8 @@ class HeaderTests(unittest.TestCase):
 
     def job(self, *titles, full=False):
         self.site.recentchanges.return_value = [{'title': t} for t in titles]
-        self.site.allpages.return_value = [self.page(t) for t in titles]
+        if full:
+            self.site.allpages.return_value = [self.page(t) for t in titles]
         with patch.object(sys, 'argv', ['header_task.py', 'login', '-all']
                           + ([] if full else ['-l'])):
             runpy.run_path(str(self.script), run_name='__main__')
@@ -267,19 +278,17 @@ class HeaderTests(unittest.TestCase):
             self.p.getOldVersion.side_effect = {1: '', 2: 'ع' * count}.__getitem__
             self.assertEqual(self.h.isBotArticle(self.p), count == 500)
 
-    def test_weekly_full_run(self):
+    def test_full_cycle(self):
         self.job('Article', full=True)
+        self.assertEqual(Path(self.h.ARTICLE_CURSOR).read_text(), '')
         self.job('Article', full=True)
-        self.p.save.assert_called_once()
+        self.assertEqual(self.p.protection.call_count, 2)
         self.assertIsNone(self.h.get_last_run_datetime())
-        self.assertFalse(self.h.reset_recent_log_if_due(0))
-        Path(self.h.RECENT_LOG_RESET_FILE).write_text('0')
-        self.assertTrue(self.h.reset_recent_log_if_due(7 * 86400))
-        self.assertEqual(self.h.load_pages_in_log(), [])
+        self.assertFalse((self.root / 'recent_log.txt').exists())
 
     def test_hourly(self):
-        Path(self.h.RECENT_LOG_FILE).write_text('Article\n')
-        self.submit.return_value = {'query': {'categorymembers': [{'title': 'Old'}]}}
+        (self.root / 'recent_log.txt').write_text('Article\n')
+        self.site.allpages.return_value = [self.p, self.page('Old')]
         self.job('Article', 'Article')
         self.assertIn('{{مقال مامراجعش|date=غشت 2010}}', self.p.text)
         self.p.save.assert_called_once()
@@ -290,9 +299,6 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(checkpoint, query['end'].replace(microsecond=0))
         self.job()
         self.assertEqual(self.site.recentchanges.call_args.kwargs['start'], checkpoint)
-        self.submit.assert_called_once()
-        self.h.write_bot_article_recheck_time(100)
-        self.assertTrue(self.h.bot_article_recheck_is_due(100 + 7 * 86400))
 
     def test_weekly_user_log(self):
         pywikibot.User.return_value.groups = Mock(return_value=[])
@@ -310,37 +316,101 @@ class HeaderTests(unittest.TestCase):
             self.assertEqual(pywikibot.User.return_value.groups.call_count, 2)
             self.assertNotIn('{{مقال مامراجعش', self.page('Fourth').text)
 
-    def test_multiple_batches(self):
-        self.submit.side_effect = [
-            {'query': {'categorymembers': [{'title': 'First'}]},
-             'continue': {'continue': '-||', 'cmcontinue': 'page2'}},
-            {'query': {'categorymembers': [{'title': 'Second'}]}},
-        ]
-        self.job()
-        self.page('First').save.assert_called_once()
-        self.page('Second').save.assert_called_once()
-        self.assertFalse(self.h.bot_article_recheck_is_due())
-
-    def test_resume_category_after_interruption(self):
-        cursor = {'continue': '-||', 'cmcontinue': 'page2'}
-        self.submit.return_value = {'query': {'categorymembers': [{'title': 'First'}]},
-                                    'continue': cursor}
-        with patch('time.monotonic', return_value=0) as clock:
-            self.page('First').save.side_effect = lambda summary: setattr(clock, 'return_value', 99999)
-            self.job()
-        self.assertEqual(self.site.simple_request.call_args.kwargs['cmlimit'], 100)
-        self.assertTrue(self.h.bot_article_recheck_is_due())
-        self.submit.return_value = {'query': {'categorymembers': [{'title': 'Second'}]}}
+    def test_resume_after_interruption(self):
         second = self.page('Second')
-        second.revisions.side_effect = RuntimeError('interrupted')
-        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
-            self.job()
-        self.assertIsNotNone(self.h.get_last_run_datetime())
+        second.revisions.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.job('First', 'Second', full=True)
+        cursor = Path(self.h.ARTICLE_CURSOR)
+        self.assertEqual(cursor.read_text(), 'First')
         second.revisions.side_effect = None
+        self.site.allpages.return_value = [self.page('First'), second]
         self.job()
-        self.assertEqual(self.site.simple_request.call_args.kwargs['cmcontinue'], 'page2')
-        self.assertFalse(self.h.bot_article_recheck_is_due())
+        self.site.allpages.assert_called_with(start='First', namespace=0, filterredir=False)
+        self.page('First').protection.assert_called_once()
         second.save.assert_called_once()
+        self.assertEqual(cursor.read_text(), '')
+
+    def test_resume_after_deleted_title(self):
+        self.h.write_article_cursor('عوام 1960')
+        self.job('عوام 1970', full=True)
+        self.site.allpages.assert_called_with(start='عوام 1960', namespace=0, filterredir=False)
+        self.page('عوام 1970').save.assert_called_once()
+
+    def test_budget_and_retry(self):
+        first = self.page('First')
+        second = self.page('Second')
+        self.site.allpages.return_value = [first, second]
+        with patch('time.monotonic', return_value=0) as clock:
+            def failed(summary):
+                clock.return_value = 99999
+                raise RuntimeError('failed')
+            first.save.side_effect = failed
+            self.job()
+        self.assertEqual(self.h.load_failed_saves(), {'First'})
+        self.assertEqual(Path(self.h.ARTICLE_CURSOR).read_text(), 'First')
+        second.protection.assert_not_called()
+        first.save.side_effect = None
+        first.text = 'Body'
+        self.job()
+        self.assertFalse(self.h.load_failed_saves())
+        self.assertEqual(first.save.call_count, 2)
+        second.save.assert_called_once()
+
+    def test_protected_pages(self):
+        self.h.write_failed_saves({'Article'})
+        self.p.protection.return_value = {'edit': ('autoconfirmed', 'infinity')}
+        late = self.page('Late')
+        late.save.side_effect = pywikibot.exceptions.LockedPageError(late)
+        self.page('Next').protection.return_value = {'move': ('sysop', 'infinity')}
+        self.job('Late', 'Next')
+        self.p.save.assert_not_called()
+        self.page('Next').save.assert_called_once()
+        self.assertFalse(self.h.load_failed_saves())
+
+    def test_processing_failure_is_retried(self):
+        self.p.revisions.side_effect = RuntimeError('temporary')
+        self.job('Article', 'Next')
+        self.page('Next').save.assert_called_once()
+        self.assertEqual(self.h.load_failed_saves(), {'Article'})
+        self.p.revisions.side_effect = None
+        self.job()
+        self.p.save.assert_called_once()
+        self.assertFalse(self.h.load_failed_saves())
+
+    def test_partial_checkpoint(self):
+        def changes(**kwargs):
+            for i in range(25):
+                yield {'title': 'Article', 'timestamp': '2025-01-02T03:04:05Z'}
+            raise RuntimeError('feed interrupted')
+        self.site.recentchanges.side_effect = changes
+        with self.assertRaisesRegex(RuntimeError, 'feed interrupted'):
+            self.job()
+        self.assertEqual(Path(self.h.LAST_RUN_FILE).read_text(), '2025-01-02 03:04:05')
+
+    def test_revision_pagination(self):
+        def batch(i):
+            row = dict(revid=i, parentid=i-1, user='Editor', size=100*i,
+                       timestamp='2010-08-24T00:00:00Z')
+            return {'query': {'pages': [{'revisions': [row]}]}}
+        first = batch(1)
+        first['continue'] = {'rvcontinue': 'next', 'continue': '||'}
+        self.site.simple_request.side_effect = None
+        self.site.simple_request.return_value.submit.side_effect = [first, batch(2)]
+        stream = self.h.revision_metadata(self.p)
+        self.assertEqual(next(stream).revid, 1)
+        self.site.simple_request.assert_called_once()
+        self.assertEqual(next(stream).revid, 2)
+        self.assertEqual(self.site.simple_request.call_args.kwargs['rvcontinue'], 'next')
+
+    def test_weekly_diagnostics(self):
+        self.h.print_to_console_and_log('progress')
+        start = 1000
+        self.h.purge_diagnostics(start)
+        self.h.purge_diagnostics(start + 1)
+        self.assertIn('progress', Path(self.h.LOCAL_LOG).read_text())
+        self.h.purge_diagnostics(start + 7 * 86400)
+        self.assertEqual(Path(self.h.LOCAL_LOG).read_text(), '')
 
     def test_stream_recent_changes(self):
         def changes(**kwargs):

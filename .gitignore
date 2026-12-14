@@ -152,6 +152,7 @@ bot_article_last_recheck.txt.tmp
 Task 2 - inline tags and categories/headers/header_task.lock
 Task 2 - inline tags and categories/headers/user_groups.sqlite3*
 Task 2 - inline tags and categories/headers/bot_article_cursor.json*
+Task 2 - inline tags and categories/headers/last_processed_article.txt*
 
 # Local credentials and data
 /replacements.txt

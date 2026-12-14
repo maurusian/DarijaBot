@@ -8,6 +8,7 @@ from   datetime             import datetime, timedelta, timezone
 from   sys                  import argv
 from functools import lru_cache
 import sqlite3
+from types import SimpleNamespace
 from contextlib import closing
 
 print("local path:",os.getcwd())
@@ -24,20 +25,31 @@ DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 LEGACY_DATE_FORMAT = "%Y-%m-%d %H:%M"
 INITIAL_LOOKBACK_HOURS = 24
 
-RECENT_LOG_FILE = local_folder+"/recent_log.txt"
-RECENT_LOG_RESET_FILE = local_folder+"/recent_log_last_reset.txt"
-RECENT_LOG_RESET_DAYS = 7
+ARTICLE_CURSOR = os.path.join(local_folder, 'last_processed_article.txt')
 
 FAILED_SAVE_FILE = local_folder+"/failed_saves.txt"
 SAVE_FAILURE_ALERT_THRESHOLD = 3
 
-BOT_CREATED_CATEGORY = "تصنيف:مقالات زادهوم داريجابوت"
-BOT_ARTICLE_RECHECK_FILE = local_folder+"/bot_article_last_recheck.txt"
-BOT_ARTICLE_RECHECK_DAYS = 7
-
 JOB_ID_MSG_PART = "نمرة د دّوزة {}"
 
 LOCAL_LOG = local_folder+"/task2.log"
+
+
+def purge_diagnostics(now):
+    marker = LOCAL_LOG + '.reset.log'
+    try:
+        with open(marker, encoding='ascii') as f:
+            last_reset = float(f.read())
+        if now - last_reset < 7 * 86400:
+            return
+    except (FileNotFoundError, ValueError):
+        # Preserve existing diagnostics for the first week after deployment.
+        pass
+    else:
+        with open(LOCAL_LOG, 'w', encoding='utf-8'):
+            pass
+    with open(marker, 'w', encoding='ascii') as f:
+        f.write(str(now))
 
 
 
@@ -138,39 +150,12 @@ def write_failed_saves(titles):
             f.write(title + '\n')
     os.replace(temporary_file, FAILED_SAVE_FILE)
 
-def bot_article_recheck_is_due(now=None):
-    current_time = time.time() if now is None else now
-    try:
-        with open(BOT_ARTICLE_RECHECK_FILE, 'r', encoding='utf-8') as f:
-            last_recheck = float(f.read().strip())
-    except (OSError, ValueError):
-        return True
-    return current_time - last_recheck >= BOT_ARTICLE_RECHECK_DAYS * 24 * 3600
-
-def write_bot_article_recheck_time(recheck_time=None):
-    current_time = time.time() if recheck_time is None else recheck_time
-    temporary_file = BOT_ARTICLE_RECHECK_FILE + '.tmp'
-    with open(temporary_file, 'w', encoding='utf-8') as f:
-        f.write(str(current_time))
-    os.replace(temporary_file, BOT_ARTICLE_RECHECK_FILE)
-
 def get_time_string():
     raw_time = pywikibot.Timestamp.now(tz=timezone.utc)
     #utc_time = datetime.now(tz=timezone.utc)
     raw_time_parts = str(raw_time).split('T')
     date_parts = raw_time_parts[0].split('-')
     return " "+raw_time_parts[1][:-4]+"، "+date_parts[2]+" "+MONTHS[int(date_parts[1])-1]["ary_name"]+" "+date_parts[0]+" (UTC)"
-
-def load_pages_in_log():
-    if not os.path.exists(RECENT_LOG_FILE):
-        return []
-    with open(RECENT_LOG_FILE,'r',encoding='utf-8') as f:
-        page_name_list = f.read().strip().splitlines()
-    
-    for i in range(len(page_name_list)):
-        page_name_list[i] = page_name_list[i].strip()
-    
-    return page_name_list
 
 def get_final_target(page):
     temp = page
@@ -183,39 +168,6 @@ def get_final_target(page):
                 log.write("Error: "+str(sys.exc_info())+'\n')
     return temp
 
-
-def reset_recent_log_if_due(now=None):
-    """Empty the full-run page log once per reset interval.
-
-    A separate timestamp is necessary because appending page titles continually
-    refreshes the log file's modification time.
-    """
-    current_time = time.time() if now is None else now
-    last_reset = None
-
-    if os.path.exists(RECENT_LOG_RESET_FILE):
-        try:
-            with open(RECENT_LOG_RESET_FILE, 'r', encoding='utf-8') as f:
-                last_reset = float(f.read().strip())
-        except (OSError, ValueError):
-            pass
-
-    reset_interval = RECENT_LOG_RESET_DAYS * 24 * 3600
-    reset_due = last_reset is None or current_time - last_reset >= reset_interval
-    if not reset_due:
-        return False
-
-    log_temporary_file = RECENT_LOG_FILE + '.tmp'
-    with open(log_temporary_file, 'w', encoding='utf-8'):
-        pass
-    os.replace(log_temporary_file, RECENT_LOG_FILE)
-
-    reset_temporary_file = RECENT_LOG_RESET_FILE + '.tmp'
-    with open(reset_temporary_file, 'w', encoding='utf-8') as f:
-        f.write(str(current_time))
-    os.replace(reset_temporary_file, RECENT_LOG_RESET_FILE)
-    print_to_console_and_log(f'{RECENT_LOG_FILE} reset after weekly interval.')
-    return True
 
 #List of subprograms
 ##Help functions
@@ -479,15 +431,38 @@ def is_bot(user):
     return user in BOT_LIST or 'bot' in user_groups(user)
 
 
+def revision_metadata(page):
+    """Stream oldest-first metadata without populating Page's revision cache."""
+    cursor = {}
+    while True:
+        data = page.site.simple_request(
+            action='query', prop='revisions', titles=page.title(), rvdir='newer',
+            rvprop='ids|timestamp|user|size', rvlimit=100, formatversion=2, **cursor,
+        ).submit()
+        article = data['query']['pages'][0]
+        if article.get('missing'):
+            return
+        for row in article['revisions']:
+            yield SimpleNamespace(
+                revid=row['revid'], parentid=row['parentid'], user=row.get('user'),
+                size=row['size'], timestamp=pywikibot.Timestamp.fromISOformat(row['timestamp']),
+            )
+        if 'continue' not in data:
+            return
+        if data['continue'] == cursor:
+            raise RuntimeError('Revision continuation did not advance')
+        cursor = data['continue']
+
+
 def is_created_by_bot(page):
-    first = next(iter(page.revisions(reverse=True, total=1)), None)
+    first = next(revision_metadata(page), None)
     return bool(first and is_bot(first.user))
 
 
 def is_human_edits_sum_exceed_1000_bytes(page):
     total_bytes = 0
     previous_size = 0
-    for revision in page.revisions(reverse=True):
+    for revision in revision_metadata(page):
         if revision.size > previous_size and not is_bot(revision.user):
             total_bytes += revision.size - previous_size
             if total_bytes > 1000:
@@ -506,7 +481,7 @@ def filtered_revision_size(page, revid):
 def is_human_pure_text_sum_exceed_1000_bytes(page):
     total = 0
     last_id, last_size = 0, 0
-    for revision in page.revisions(reverse=True):
+    for revision in revision_metadata(page):
         if is_bot(revision.user):
             continue
         if revision.parentid != last_id:
@@ -551,7 +526,7 @@ def setUnreviewedTag(page, text, message):
         return text, message
 
     # Read oldest first so creation never contributes and we can stop at 500.
-    history = iter(page.revisions(reverse=True))
+    history = revision_metadata(page)
     creation = next(history, None)
     if creation is None or creation.parentid or is_experienced_editor(creation.user):
         return text, message
@@ -978,8 +953,6 @@ def add_smth_not_right_tag(page,text,MESSAGE):
 
 #site = pywikibot.Site()
 
-RECHECK_CURSOR = os.path.join(local_folder, 'bot_article_cursor.json')
-RECHECK_BATCH_SIZE = 100
 RECHECK_BUDGET_MINUTES = int(os.environ.get('RECHECK_BUDGET_MINUTES', '45'))
 
 
@@ -988,55 +961,64 @@ def scheduled_pages(failed_saves, end):
     start = get_last_run_datetime()
     if start is None:
         start = end - timedelta(hours=INITIAL_LOOKBACK_HOURS)
+        write_run_time(start)
     print_to_console_and_log(f'Recent changes from {start} to {end}')
     seen = set(failed_saves)
     for title in sorted(seen):
-        yield pywikibot.Page(site, title)
+        yield title
 
     changes = site.recentchanges(
         reverse=True, bot=False, namespaces=[ARTICLE_NAMESPACE],
         top_only=True, start=start, end=end,
     )
-    for change in changes:
+    for index, change in enumerate(changes, 1):
         title = change['title']
         if title not in seen:
             seen.add(title)
-            yield pywikibot.Page(site, title)
+            yield title
+        # Resume inclusively so edits sharing a timestamp cannot be skipped.
+        # The consumer has now processed this title or durably queued it.
+        if index % 25 == 0:
+            write_run_time(pywikibot.Timestamp.fromISOformat(str(change['timestamp'])).replace(
+                tzinfo=timezone.utc))
 
     # The foreground work is complete, including durable retries for failed saves.
     write_run_time(end)
-    if not bot_article_recheck_is_due():
-        return
+    yield from alphabetical_pages(seen, deadline)
 
+
+def write_article_cursor(title):
+    temporary = ARTICLE_CURSOR + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as out:
+        out.write(title)
+    os.replace(temporary, ARTICLE_CURSOR)
+
+
+def alphabetical_pages(seen, deadline=None):
+    """Resume in MediaWiki order after the last handled title."""
     try:
-        with open(RECHECK_CURSOR, encoding='utf-8') as f:
-            cursor = json.load(f)
+        with open(ARTICLE_CURSOR, encoding='utf-8') as source:
+            previous = source.read().strip()
     except FileNotFoundError:
-        cursor = {}
+        previous = ''
 
-    # Finish each batch before checking the budget so a slow batch still advances.
-    while time.monotonic() < deadline:
-        result = site.simple_request(
-            action='query', list='categorymembers', cmtitle=BOT_CREATED_CATEGORY,
-            cmnamespace=ARTICLE_NAMESPACE, cmlimit=RECHECK_BATCH_SIZE, **cursor,
-        ).submit()
-        members = result['query']['categorymembers']
-        print_to_console_and_log(f'Bot article recheck batch: {len(members)}')
-        for member in members:
-            if member['title'] not in seen:
-                yield pywikibot.Page(site, member['title'])
-
-        next_cursor = result.get('continue', {})
-        if next_cursor and next_cursor == cursor:
-            raise RuntimeError('Category continuation did not advance')
-        cursor = next_cursor
-        with open(RECHECK_CURSOR + '.tmp', 'w', encoding='utf-8') as f:
-            json.dump(cursor, f)
-        os.replace(RECHECK_CURSOR + '.tmp', RECHECK_CURSOR)
-        if not cursor:
-            write_bot_article_recheck_time()
+    pages = iter(site.allpages(start=previous or '!', namespace=ARTICLE_NAMESPACE,
+                               filterredir=False))
+    while deadline is None or time.monotonic() < deadline:
+        page = next(pages, None)
+        if page is None:
+            write_article_cursor('')
+            print_to_console_and_log('Article traversal complete. Next run starts a new cycle.')
             return
-    print_to_console_and_log('Recheck time budget reached; resuming next run.')
+        title = page.title()
+        # The start title is inclusive, but may have moved or been deleted.
+        if title == previous:
+            continue
+        if title not in seen:
+            yield title
+        # Resume here only after processing, skipping or persisting a retry.
+        write_article_cursor(title)
+    print_to_console_and_log('Article traversal paused until the next run.')
 
 
 def log_peak_memory():
@@ -1047,6 +1029,7 @@ def log_peak_memory():
 
 
 def main():
+    purge_diagnostics(time.time())
     function_map = {
                     'setNoSourceTag': setNoSourceTag
                    ,'setNoCategoryTag': setNoCategoryTag
@@ -1066,70 +1049,67 @@ def main():
     failed_saves = load_failed_saves()
     if last_edited_mode:
         pool = scheduled_pages(failed_saves, run_started_at)
-        pages_in_log = set()
     else:
-        reset_recent_log_if_due()
-        pages_in_log = set(load_pages_in_log())
-        pool = site.allpages(namespace=ARTICLE_NAMESPACE, filterredir=False)
+        pool = alphabetical_pages(set())
 
     consecutive_save_failures = 0
     maximum_consecutive_save_failures = 0
     save_attempts = 0
     save_failures_this_run = 0
 
-    with open(RECENT_LOG_FILE,'a',encoding='utf-8') as f:
-        for i, page in enumerate(pool, 1):
-            if i % 25 == 0:
-                log_peak_memory()
-            print_to_console_and_log(f'Processing page {i}: {page.title()}')
-            if str(page.title()) not in pages_in_log:
-                page_title = page.title()
-                save_failed = False
-
-                MESSAGE = ""
-
-                if validate_page(page):
-                    #print("checking page "+str(i))
-
-                    new_text = page.text
-
-                    for func in function_map.keys():
-                        new_text,MESSAGE = function_map[func](page,new_text,MESSAGE)
-
-                    if new_text != page.text:
-                        #print("page text has been changed")
-                        page.text = new_text
-                        if JOB_ID is not None:
-                            MESSAGE+=" - "+JOB_ID_MSG_PART.format(JOB_ID)
-                        save_attempts += 1
-                        try:
-                            page.save(MESSAGE)
-                            consecutive_save_failures = 0
-                        except Exception as error:
-                            save_failed = True
-                            save_failures_this_run += 1
-                            consecutive_save_failures += 1
-                            maximum_consecutive_save_failures = max(
-                                maximum_consecutive_save_failures,
-                                consecutive_save_failures,
-                            )
-                            failed_saves.add(page_title)
-                            write_failed_saves(failed_saves)
-                            print_to_console_and_log(
-                                f'Failed to save {page_title!r}: {error!r}'
-                            )
-
-                if not save_failed and page_title in failed_saves:
-                    failed_saves.remove(page_title)
+    processing_failures = 0
+    for i, title in enumerate(pool, 1):
+        if i % 25 == 0:
+            log_peak_memory()
+        print_to_console_and_log(f'Processing page {i}: {title}')
+        saving = False
+        try:
+            page = pywikibot.Page(site, title)
+            if 'edit' in page.protection():
+                print_to_console_and_log(f'Skipping edit-protected page: {title}')
+            elif validate_page(page):
+                new_text, message = page.text, ''
+                for transform in function_map.values():
+                    new_text, message = transform(page, new_text, message)
+                if new_text != page.text:
+                    page.text = new_text
+                    save_attempts += 1
+                    saving = True
+                    page.save(message + ' - ' + JOB_ID_MSG_PART.format(JOB_ID))
+                    consecutive_save_failures = 0
+        except (pywikibot.exceptions.LockedPageError,
+                pywikibot.exceptions.CascadeLockedPageError,
+                pywikibot.exceptions.LockedNoPageError) as error:
+            print_to_console_and_log(f'Skipping protected page {title!r}: {error!r}')
+        except Exception as error:
+            if saving and getattr(error, 'code', None) in {
+                    'protectedpage', 'protectedtitle', 'cascadeprotected'}:
+                print_to_console_and_log(f'Skipping protected page {title!r}: {error!r}')
+                if title in failed_saves:
+                    failed_saves.remove(title)
                     write_failed_saves(failed_saves)
+                continue
+            if saving:
+                save_failures_this_run += 1
+                consecutive_save_failures += 1
+                maximum_consecutive_save_failures = max(
+                    maximum_consecutive_save_failures, consecutive_save_failures)
+            else:
+                processing_failures += 1
+            failed_saves.add(title)
+            write_failed_saves(failed_saves)
+            stage = 'save' if saving else 'process'
+            print_to_console_and_log(f'Failed to {stage} {title!r}: {error!r}')
+            continue
 
-                if not last_edited_mode:
-                    f.write(page.title()+'\n')
+        if title in failed_saves:
+            failed_saves.remove(title)
+            write_failed_saves(failed_saves)
 
     log_peak_memory()
     print_to_console_and_log(
         f'Save summary: {save_failures_this_run}/{save_attempts} failed; '
-        f'{len(failed_saves)} queued for retry'
+        f'{processing_failures} processing errors; {len(failed_saves)} queued for retry'
     )
     if maximum_consecutive_save_failures >= SAVE_FAILURE_ALERT_THRESHOLD:
         raise RuntimeError(
