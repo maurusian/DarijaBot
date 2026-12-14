@@ -516,7 +516,18 @@ def has_bot_tag(text):
     return BOT_TAG_PATTERN.search(textlib.removeDisabledParts(text, tags=['comment', 'nowiki']))
 
 
+def load_trusted_reviewers():
+    with open(os.path.join(local_folder, 'trusted_reviewers.txt'), encoding='utf-8-sig') as source:
+        return {line.strip().replace('_', ' ') for line in source
+                if line.strip() and not line.lstrip().startswith('#')}
+
+
+TRUSTED_REVIEWERS = load_trusted_reviewers()
+
+
 def is_experienced_editor(username):
+    if username and username.replace('_', ' ') in TRUSTED_REVIEWERS:
+        return True
     return bool({'sysop', 'patroller'}.intersection(user_groups(username)))
 
 
@@ -541,6 +552,10 @@ def setUnreviewedTag(page, text, message):
             if reviewed_bytes >= 500:
                 return text, message
         previous = revision
+
+    # Only the latest revision gives the current size. Exactly 30% still qualifies.
+    if reviewed_bytes * 100 > previous.size * 30:
+        return text, message
 
     created = creation.timestamp
     date = f'{MOROCCAN_MONTHS[created.month - 1]} {created.year}'

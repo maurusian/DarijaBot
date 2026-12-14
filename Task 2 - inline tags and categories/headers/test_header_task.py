@@ -24,6 +24,8 @@ class HeaderTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.script = self.root / 'header_task.py'
         shutil.copyfile(Path(__file__).with_name(self.script.name), self.script)
+        shutil.copyfile(Path(__file__).with_name('trusted_reviewers.txt'),
+                        self.root / 'trusted_reviewers.txt')
         self.site = Mock()
         self.site.recentchanges.return_value = []
         self.pages = {}
@@ -231,6 +233,20 @@ class HeaderTests(unittest.TestCase):
                 else:
                     self.assertEqual(result, ('Body', 'prior '))
 
+    def test_additional_trusted_reviewer(self):
+        history = self.p.revisions.return_value
+        history[0].user = 'Tifratin'
+        self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
+        self.assertFalse(self.h.is_bot('Tifratin'))
+        history[0].user = 'Newcomer'
+        history.append(SimpleNamespace(user='Tifratin', revid=2, parentid=1, size=800))
+        self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
+
+    def test_manual_reviewer_list(self):
+        (self.root / 'trusted_reviewers.txt').write_text(
+            '# comment\n\n  Another_Editor  \n', encoding='utf-8')
+        self.assertEqual(self.h.load_trusted_reviewers(), {'Another Editor'})
+
     def test_unreviewed_absolute_deltas(self):
         groups = {'Editor': ['sysop'], 'Patrol': ['patroller'], 'Auto': ['autopatrolled']}
         pywikibot.User.side_effect = lambda site, name: Mock(groups=lambda: groups.get(name, []))
@@ -244,6 +260,24 @@ class HeaderTests(unittest.TestCase):
         for size in (2200, 1800):
             history[-1].size = size
             self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
+
+    def test_unreviewed_percentage_of_latest_size(self):
+        pywikibot.User.side_effect = lambda site, name: Mock(
+            groups=lambda: ['patroller'] if name == 'Reviewer' else [])
+        history = self.p.revisions.return_value
+        history[0].size = 600
+        # +200 and -100 by a patroller, followed by ordinary article growth.
+        for user, size in [('Reviewer', 800), ('Reviewer', 700), ('Other', 1000)]:
+            history.append(SimpleNamespace(user=user, size=size, parentid=len(history),
+                                           revid=len(history) + 1))
+        for size in (999, 1000, 1001):
+            with self.subTest(size=size):
+                history[-1].size = size
+                result = self.h.setUnreviewedTag(self.p, 'Body', 'prior')
+                if size == 999:
+                    self.assertEqual(result, ('Body', 'prior'))
+                else:
+                    self.assertIn('{{مقال مامراجعش|', result[0])
 
     def test_1960_retag(self):
         page = self.page('عوام 1960')

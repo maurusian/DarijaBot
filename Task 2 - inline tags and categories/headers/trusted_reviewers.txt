@@ -1,0 +1,4 @@
+# Additional trusted editors for the unreviewed tag only.
+# One exact wiki username per line, without the user namespace.
+Tifratin
+Mr. Lechkar
