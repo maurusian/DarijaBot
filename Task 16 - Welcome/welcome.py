@@ -1,7 +1,7 @@
 import pywikibot
 from pywikibot import Family
 import random
-from copy import deepcopy
+from time import sleep
 #from params import MONTHS no longer in use
 from datetime import datetime, timezone
 from sys import argv
@@ -21,7 +21,7 @@ print("script name:",os.path.basename(__file__))
 
 local_folder = os.path.dirname(__file__) #os.getcwd()
 
-site = pywikibot.Site()
+site = None
 
 def read_json(site):
     json_params = pywikibot.Page(site,global_param_file)
@@ -30,9 +30,7 @@ def read_json(site):
 
     return jason
 
-global_param_json = read_json(site)
-
-MONTHS = global_param_json["MONTHS"]
+MONTHS = []
 
 ADMIN_LIST = ["Ideophagous","Reda benkhadra","Anass Sedrati"]
 
@@ -161,113 +159,153 @@ def get_users_oldest_registration_date(username,ary_reg_date):
 
 
 
-if __name__ == '__main__':
-    print(len(argv))
-    runtime = runtime_dir()
-    treated_users = WelcomeHistory(Path(local_folder), runtime)
-    local_args = argv[3:] or None
+def retry_read(operation):
+    for delay in (10, 30, 60):
+        try:
+            return operation()
+        except pywikibot.exceptions.ServerError as error:
+            print(f'{error}. Retrying read in {delay}s', flush=True)
+            sleep(delay)
+    return operation()
 
-    #local_args = 0 
-    if local_args is not None:
-        
-        namespaces = []
-        pools = []
-        if local_args[0] == '-l':
-            run_start = pywikibot.Timestamp.now(tz=timezone.utc)
-            start = checkpoint_start(Path(local_folder), runtime, run_start)
-            last_run_time = pywikibot.Timestamp.fromtimestamp(start.timestamp(), timezone.utc)
-            print(last_run_time)
-            print("running for last changed pages")
-            #load last changed
-            last_changes = site.recentchanges(reverse=True, bot=False, top_only=True,
-                                              start=last_run_time, end=run_start)
-            #create page pool
-            #NEXT: check other potential last_change types
 
-            pools = [[pywikibot.Page(site, item['title']) for item in last_changes]]
-            namespaces = ['any']
+def prepare_welcome(name, new_account):
+    user = pywikibot.User(site, name)
+    if new_account and 'bot' in user.groups():
+        return None
+    talk = user.getUserTalkPage()
+    if new_account:
+        if talk.text:
+            return None
+    elif talk.text or talk.exists():
+        if set(talk.contributors()) != {'MenoBot'}:
+            return None
+    registered = new_account or user.isRegistered()
+    template = ACCT_WELCOME_TAG if registered else IP_WELCOME_TAG
+    talk.text = template.replace('{admin}', get_random_admin()).replace('{time}', get_time_string())
+    return talk, ACCT_SAVE_MESSAGE if registered else IP_SAVE_MESSAGE
 
-        elif len(local_args) > 1 and local_args[0] == '-a':
-            print([int(ns) for ns in local_args[1:]])
-            #print(EARLIEST_TIME)
-            
-            for ns in [int(ns) for ns in local_args[1:]]:
-                pools.append(site.allpages(namespace=ns))
-                namespaces.append(ns)
-            
-        else:
-            print("running for all articles")
-            #load all pages on the article namespace, default option
-            pools = [site.allpages(namespace=ARTICLE_NAMESPACE)]
-            namespaces = [0]
-        
-        for pool in pools:
-            print("Runnng for namespaces: "+NAMESPACES[namespaces[pools.index(pool)]])
-            pool_size = len(list(deepcopy(pool)))
-            print('Pool size: '+str(pool_size))
-            i = 1
-            for page in pool:
-                print('*********'+str(i)+'/'+str(pool_size))
+
+class WelcomeRun:
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.history = WelcomeHistory(Path(local_folder), runtime)
+        self.queue = runtime / 'pending_welcomes.json'
+        self.pending = json.loads(self.queue.read_text(encoding='utf-8')) if self.queue.exists() else {}
+        self.seen = set()
+        self.streak = 0
+
+    def persist(self):
+        temp = self.queue.with_suffix('.tmp')
+        temp.write_text(json.dumps(self.pending, ensure_ascii=False), encoding='utf-8')
+        temp.replace(self.queue)
+
+    def visit(self, name, new_account=False):
+        if not name or name in self.history:
+            if name in self.pending:
+                del self.pending[name]
+                self.persist()
+            return
+        if name in self.seen:
+            return
+        self.seen.add(name)
+        try:
+            prepared = retry_read(lambda: prepare_welcome(name, new_account))
+            if prepared:
+                talk, summary = prepared
+                # A failed response may still mean the edit succeeded. Recheck next run.
+                talk.save(summary)
+                self.history.record(name)
+        except pywikibot.exceptions.InvalidTitleError:
+            print(f'Skipping invalid username {name!r}')
+        except Exception as error:
+            self.pending[name] = new_account
+            self.persist()
+            self.streak += 1
+            print(f'Queued {name!r} for retry: {error!r}', flush=True)
+            if self.streak >= 3:
+                raise RuntimeError('Three consecutive welcome failures') from error
+            return
+        self.streak = 0
+        if name in self.pending:
+            del self.pending[name]
+            self.persist()
+
+    def recent(self, end):
+        start = checkpoint_start(Path(local_folder), self.runtime, end)
+        start = pywikibot.Timestamp.fromtimestamp(start.timestamp(), timezone.utc)
+        print(f'Recent editors from {start} to {end}', flush=True)
+        changes = site.recentchanges(reverse=True, bot=False, changetype='edit|new',
+                                     start=start, end=end)
+        for index, change in enumerate(changes, 1):
+            self.visit(change.get('user'))
+            if index % 25 == 0:
+                # Replay the boundary second to include timestamp ties.
+                stamp = pywikibot.Timestamp.fromISOformat(str(change['timestamp']))
+                save_checkpoint(self.runtime, stamp.replace(tzinfo=timezone.utc))
+        save_checkpoint(self.runtime, end)
+
+    def contributors(self, args):
+        namespaces = [int(ns) for ns in args[1:]] if args[0] == '-a' and len(args) > 1 else [0]
+        for ns in namespaces:
+            for page in site.allpages(namespace=ns):
                 try:
-                    contributors = dict(page.contributors())
-
-                    for contributor in contributors.keys():
-                        if contributor in treated_users:
-                            continue
-                        try:
-                            user = pywikibot.User(site,contributor)
-                        except pywikibot.exceptions.InvalidTitleError:
-                            print("InvalidTitleError: "+traceback.format_exc())
-                            user = None
-                        if user is not None:
-                            user_talk_page = user.getUserTalkPage()
-                            if user_talk_page.text == "" and not user_talk_page.exists():
-                                #now = datetime.now()
-                                time = get_time_string()
-                                admin = get_random_admin()
-                                if user.isRegistered():
-                                    WELCOME = ACCT_WELCOME_TAG.replace("{admin}",admin).replace("{time}",time)
-                                    SAVE_MESSAGE = ACCT_SAVE_MESSAGE
-                                else:
-                                    WELCOME = IP_WELCOME_TAG.replace("{admin}",admin).replace("{time}",time)
-                                    SAVE_MESSAGE = IP_SAVE_MESSAGE
-                                user_talk_page.text = WELCOME
-                                user_talk_page.save(SAVE_MESSAGE)
-                                treated_users.record(contributor)
-                            else:
-                                talk_page_contributors = dict(user_talk_page.contributors())
-                                #print(page.title())
-                                #print(talk_page_contributors)
-                                if len(talk_page_contributors.keys()) == 1 and list(talk_page_contributors.keys())[0] == 'MenoBot':
-                                    
-                                    time = get_time_string()
-                                    admin = get_random_admin()
-                                    if user.isRegistered():
-                                        WELCOME = ACCT_WELCOME_TAG.replace("{admin}",admin).replace("{time}",time)
-                                        SAVE_MESSAGE = ACCT_SAVE_MESSAGE
-                                    else:
-                                        WELCOME = IP_WELCOME_TAG.replace("{admin}",admin).replace("{time}",time)
-                                        SAVE_MESSAGE = IP_SAVE_MESSAGE
-                                    user_talk_page.text = WELCOME
-                                    user_talk_page.save(SAVE_MESSAGE)
-                                    treated_users.record(contributor)
+                    names = retry_read(lambda: list(page.contributors()))
                 except pywikibot.exceptions.NoPageError:
-                    print("Skipped non existing page")
-                i+=1
-        if local_args[0] == '-l':
-            save_checkpoint(runtime, run_start)
+                    continue
+                for name in names:
+                    self.visit(name)
 
-    
-    new_users = get_new_users(site, limit=NEWUSER_COUNT_LIMIT)
-    for user in new_users:
-        username = user.username
-        if username in treated_users or 'bot' in user.groups():
-            continue
-        user_talk_page = user.getUserTalkPage()
-        if user_talk_page.text == "":
-            user_talk_page.text = ACCT_WELCOME_TAG.replace(
-                "{admin}", get_random_admin()).replace("{time}", get_time_string())
-            user_talk_page.save(ACCT_SAVE_MESSAGE)
-            treated_users.record(username)
-    
-#'''
+    def execute(self, args):
+        failed = False
+        try:
+            for name, new_account in list(self.pending.items()):
+                self.visit(name, new_account)
+        except Exception:
+            failed = True
+            traceback.print_exc()
+
+        self.streak = 0
+        try:
+            if args and args[0] == '-l':
+                end = pywikibot.Timestamp.now(tz=timezone.utc)
+                retry_read(lambda: self.recent(end))
+            elif args:
+                self.contributors(args)
+        except Exception:
+            failed = True
+            traceback.print_exc()
+
+        self.streak = 0
+        try:
+            accounts = retry_read(lambda: get_new_users(site, NEWUSER_COUNT_LIMIT))
+            for user in accounts:
+                self.visit(user.username, new_account=True)
+        except Exception:
+            failed = True
+            traceback.print_exc()
+        print(f'T16 complete. Pending welcomes: {len(self.pending)}')
+        if failed:
+            raise RuntimeError('T16 phase failed. See preceding traceback.')
+
+
+def main():
+    global site, MONTHS
+    runtime = runtime_dir()
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / 'welcome.lock').open('a') as lock:
+        if os.name == 'posix':
+            import fcntl
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('T16 already running')
+                return
+        site = retry_read(pywikibot.Site)
+        MONTHS = retry_read(lambda: read_json(site))['MONTHS']
+        args = argv[1:] if argv[1:2] in (['-l'], ['-a']) else argv[3:]
+        WelcomeRun(runtime).execute(args)
+
+
+if __name__ == '__main__':
+    main()

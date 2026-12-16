@@ -30,12 +30,17 @@ class HistoryTests(unittest.TestCase):
     def test_checkpoint_migration(self):
         end = datetime(2026, 12, 13, 10, 30, 42, tzinfo=timezone.utc)
         legacy = self.folder / 'last_run.txt'
-        legacy.write_text('2026-12-10 10:30')
+        legacy.write_text('2026-12-13 10:30')
         self.assertEqual(checkpoint_start(self.folder, self.runtime, end),
-                         end.replace(day=10, second=0))
+                         end.replace(second=0))
         save_checkpoint(self.runtime, end)
         self.assertEqual(checkpoint_start(self.folder, self.runtime, end), end)
-        self.assertEqual(legacy.read_text(), '2026-12-10 10:30')
+        self.assertEqual(legacy.read_text(), '2026-12-13 10:30')
+
+    def test_stale_checkpoint(self):
+        end = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        save_checkpoint(self.runtime, datetime(2024, 4, 8, tzinfo=timezone.utc))
+        self.assertEqual(checkpoint_start(self.folder, self.runtime, end), end - timedelta(days=1))
 
     def test_seed_and_restart(self):
         history = WelcomeHistory(self.folder, self.runtime)

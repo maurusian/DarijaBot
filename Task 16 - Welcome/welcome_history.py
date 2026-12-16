@@ -22,7 +22,7 @@ def checkpoint_start(folder, runtime, end):
         except ValueError:
             continue
         if start <= end:
-            return start
+            return max(start, end - timedelta(hours=24))
     print(f'No valid T16 checkpoint at {path}. Looking back 24 hours.')
     return end - timedelta(hours=24)
 
