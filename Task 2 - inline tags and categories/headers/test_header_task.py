@@ -279,6 +279,49 @@ class HeaderTests(unittest.TestCase):
                 else:
                     self.assertIn('{{مقال مامراجعش|', result[0])
 
+    def test_ben_gurion_review_edits(self):
+        pywikibot.User.side_effect = lambda site, name: Mock(
+            groups=lambda: ['sysop', 'patroller'] if name == 'Ideophagous' else [])
+        history = self.p.revisions.return_value
+        history[0].size = 3564
+        for user, sizes in [
+                ('Author', [3548, 5579, 5601, 5495]),
+                ('DarijaBot', [5537]), ('MenoBot', [5538]),
+                ('AltHorizon', [5694, 5709]),
+                ('Ideophagous', [5709, 5715, 5713, 5734, 5775, 5771]),
+                ('DarijaBot', [5815, 5822])]:
+            for size in sizes:
+                history.append(SimpleNamespace(user=user, size=size, parentid=len(history),
+                                               revid=len(history) + 1))
+        self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', 'prior'), ('Body', 'prior'))
+
+    def test_review_count_boundaries(self):
+        pywikibot.User.side_effect = lambda site, name: Mock(
+            groups=lambda: ['patroller'] if name == 'Reviewer' else [])
+        history = self.p.revisions.return_value
+        history[0].size = 80
+
+        def edit(user, delta):
+            history.append(SimpleNamespace(user=user, size=history[-1].size + delta,
+                                           parentid=len(history), revid=len(history) + 1))
+
+        def tagged():
+            return '{{مقال مامراجعش|' in self.h.setUnreviewedTag(self.p, 'Body', '')[0]
+
+        for _ in range(4):
+            edit('Reviewer', 1)
+        edit('Tifratin', 0)
+        self.assertTrue(tagged())
+        edit('Reviewer', 0)
+        self.assertFalse(tagged())
+        edit('Author', 500)
+        self.assertFalse(tagged())
+        edit('Author', 501)
+        self.assertTrue(tagged())
+        for _ in range(5):
+            edit('Tifratin', -1)
+        self.assertFalse(tagged())
+
     def test_1960_retag(self):
         page = self.page('عوام 1960')
         self.history(page, [861, 1010, 988])

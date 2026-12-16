@@ -543,15 +543,24 @@ def setUnreviewedTag(page, text, message):
         return text, message
     previous = creation
     reviewed_bytes = 0
+    reviewer_edits = {}
     for revision in history:
         if revision.parentid != previous.revid:
             return text, message  # Incomplete history cannot establish the delta.
-        delta = abs(revision.size - previous.size)
-        if delta and is_experienced_editor(revision.user):
-            reviewed_bytes += delta
+        delta = revision.size - previous.size
+        if is_experienced_editor(revision.user):
+            user = revision.user
+            reviewer_edits[user] = reviewer_edits.get(user, 0) + 1
+            reviewed_bytes += abs(delta)
             if reviewed_bytes >= 500:
                 return text, message
+        elif delta > 500:
+            # A substantial new addition restarts only the edit-count check.
+            reviewer_edits.clear()
         previous = revision
+
+    if any(count >= 5 for count in reviewer_edits.values()):
+        return text, message
 
     # Only the latest revision gives the current size. Exactly 30% still qualifies.
     if reviewed_bytes * 100 > previous.size * 30:
