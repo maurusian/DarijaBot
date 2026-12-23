@@ -531,43 +531,68 @@ def is_experienced_editor(username):
     return bool({'sysop', 'patroller'}.intersection(user_groups(username)))
 
 
+def remove_unreviewed_tag(text, message):
+    cleaned = textlib.replaceExcept(text, UNREVIEWED_TEMPLATE, '', ['comment', 'nowiki'])
+    if cleaned != text:
+        message += 'طّاڭ ديال مقال مامراجعش تحيّد '
+    return cleaned, message
+
+
 def setUnreviewedTag(page, text, message):
-    if (page.namespace() != ARTICLE_NAMESPACE or has_bot_tag(text)
-            or UNREVIEWED_PATTERN.search(remove_comments(text))):
+    if page.namespace() != ARTICLE_NAMESPACE:
         return text, message
+    if has_bot_tag(text):
+        return remove_unreviewed_tag(text, message)
 
     # Read oldest first so creation never contributes and we can stop at 500.
     history = revision_metadata(page)
     creation = next(history, None)
-    if creation is None or creation.parentid or is_experienced_editor(creation.user):
+    if creation is None or creation.parentid:
         return text, message
+    if is_experienced_editor(creation.user):
+        return remove_unreviewed_tag(text, message)
     previous = creation
+    last_untrusted = creation.timestamp
     reviewed_bytes = 0
-    reviewer_edits = {}
+    reviewer_edits = 0
     for revision in history:
         if revision.parentid != previous.revid:
             return text, message  # Incomplete history cannot establish the delta.
         delta = revision.size - previous.size
         if is_experienced_editor(revision.user):
-            user = revision.user
-            reviewer_edits[user] = reviewer_edits.get(user, 0) + 1
+            reviewer_edits += 1
             reviewed_bytes += abs(delta)
             if reviewed_bytes >= 500:
-                return text, message
-        elif delta > 500:
-            # A substantial new addition restarts only the edit-count check.
-            reviewer_edits.clear()
+                return remove_unreviewed_tag(text, message)
+        else:
+            if revision.user and not is_bot(revision.user):
+                last_untrusted = revision.timestamp
+            if delta > 500:
+                # Only a substantial addition restarts the edit count.
+                reviewer_edits = 0
         previous = revision
 
-    if any(count >= 5 for count in reviewer_edits.values()):
-        return text, message
+    if reviewer_edits >= 5:
+        return remove_unreviewed_tag(text, message)
 
     # Only the latest revision gives the current size. Exactly 30% still qualifies.
     if reviewed_bytes * 100 > previous.size * 30:
+        return remove_unreviewed_tag(text, message)
+
+    date = f'{MOROCCAN_MONTHS[last_untrusted.month - 1]} {last_untrusted.year}'
+    if UNREVIEWED_PATTERN.search(textlib.removeDisabledParts(text, tags=['comment', 'nowiki'])):
+        def update_date(match):
+            tag = match.group()
+            field = r'(\|\s*date\s*=\s*)[^|}]*?(?=\s*[|}])'
+            if re.search(field, tag):
+                return re.sub(field, lambda m: m[1] + date, tag, count=1)
+            return tag.replace('}}', '|date=' + date + '}}', 1)
+
+        updated = textlib.replaceExcept(text, UNREVIEWED_TEMPLATE, update_date, ['comment', 'nowiki'])
+        if updated != text:
+            return updated, message + 'تاريخ طّاڭ ديال مقال مامراجعش تبدّل '
         return text, message
 
-    created = creation.timestamp
-    date = f'{MOROCCAN_MONTHS[created.month - 1]} {created.year}'
     return '{{مقال مامراجعش|date=' + date + '}}\n' + text, message + 'طّاڭ ديال مقال مامراجعش تزاد '
 
 
@@ -575,10 +600,7 @@ def setBotArticleTag(page,text,MESSAGE):
 
     tagged = has_bot_tag(text)
     if isBotArticle(page):
-        cleaned = textlib.replaceExcept(text, UNREVIEWED_TEMPLATE, '', ['comment', 'nowiki'])
-        if cleaned != text:
-            MESSAGE += 'طّاڭ ديال مقال مامراجعش تحيّد '
-            text = cleaned
+        text, MESSAGE = remove_unreviewed_tag(text, MESSAGE)
         if not tagged:
             text = BOT_ARTICLE_TAG+'\n'+text
             MESSAGE += ADD_BOT_ARTICLE_TAG_MESSAGE+SPACE

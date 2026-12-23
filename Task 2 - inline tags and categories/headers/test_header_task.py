@@ -217,10 +217,49 @@ class HeaderTests(unittest.TestCase):
 
     def test_unreviewed_scope(self):
         for body in ('{{مقال مامراجعش}}', '{{ مقال_مامراجعش |date=ماي 2020}}'):
-            self.assertEqual(self.h.setUnreviewedTag(self.p, body, ''), (body, ''))
+            updated, _ = self.h.setUnreviewedTag(self.p, body, '')
+            self.assertIn('|date=غشت 2010', updated)
+            self.assertEqual(self.h.setUnreviewedTag(self.p, updated, ''), (updated, ''))
+        self.p.revisions.reset_mock()
         self.p.namespace.return_value = 1
         self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', ''), ('Body', ''))
         self.p.revisions.assert_not_called()
+
+    def test_latest_untrusted_edit_date(self):
+        history = self.p.revisions.return_value
+        for month, user in [(6, 'Other'), (7, 'Editor'), (8, 'Tifratin'), (9, 'DarijaBot')]:
+            history.append(SimpleNamespace(user=user, size=1200, parentid=len(history),
+                                           revid=len(history)+1, timestamp=pywikibot.Timestamp(2025, month, 5)))
+        tag = '{{مقال مامراجعش|date=يوليوز 2025}}'
+        self.assertEqual(self.h.setUnreviewedTag(self.p, 'Body', '')[0], tag + '\nBody')
+        old = '{{مقال مامراجعش|date=غشت 2010|extra=yes}}\nBody'
+        updated, summary = self.h.setUnreviewedTag(self.p, old, '')
+        self.assertEqual(updated, old.replace('غشت 2010', 'يوليوز 2025'))
+        self.assertTrue(summary)
+        self.assertEqual(self.h.setUnreviewedTag(self.p, updated, ''), (updated, ''))
+
+    def test_remove_stale_aluminium_tag(self):
+        page = self.page('ألومينيوم')
+        page.revisions.return_value[0].user = 'Tifratin'
+        body = '{{معلومات عنصر كيماوي}}\n<!-- {{مقال مامراجعش}} -->'
+        text = '{{مقال مامراجعش|date=أكتوبر 2020}}\n' + body
+        result, summary = self.h.setUnreviewedTag(page, text, 'prior ')
+        self.assertEqual(result, body)
+        self.assertIn('مامراجعش', summary)
+        self.assertEqual(self.h.setUnreviewedTag(page, result, ''), (body, ''))
+
+    def test_remove_stale_jp_tag(self):
+        page = self.page('.jp')
+        page.revisions.return_value[0].timestamp = pywikibot.Timestamp(2022, 11, 1)
+        pywikibot.User.side_effect = lambda site, name: Mock(
+            groups=lambda: ['sysop'] if name == 'Ideophagous' else [])
+        history = page.revisions.return_value
+        text = '{{مقال مامراجعش|date=نونبر 2022}}\nBody'
+        for i in range(5):
+            history.append(SimpleNamespace(user='Ideophagous', revid=i+2, parentid=i+1,
+                                           size=1201+i))
+            result, _ = self.h.setUnreviewedTag(page, text, '')
+            self.assertEqual(result, text if i < 4 else 'Body')
 
     def test_unreviewed_creator_exemption(self):
         pywikibot.User.side_effect = lambda site, name: Mock(groups=lambda: [name])
@@ -310,10 +349,11 @@ class HeaderTests(unittest.TestCase):
 
         for _ in range(4):
             edit('Reviewer', 1)
-        edit('Tifratin', 0)
         self.assertTrue(tagged())
-        edit('Reviewer', 0)
+        edit('Tifratin', 0)
         self.assertFalse(tagged())
+        existing = '{{مقال مامراجعش|date=غشت 2010}}\nBody'
+        self.assertEqual(self.h.setUnreviewedTag(self.p, existing, '')[0], 'Body')
         edit('Author', 500)
         self.assertFalse(tagged())
         edit('Author', 501)
